@@ -13,7 +13,7 @@ calamine = "0.40"
 csv = "1"
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
-jpeg-encoder = "0.6"
+jpeg-encoder = "0.7"
 rust_xlsxwriter = "0.106"
 
 [dev-dependencies]
