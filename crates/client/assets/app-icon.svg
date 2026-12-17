@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="512" height="512">
+  <title>Robotics Finance</title>
+  <rect width="128" height="128" rx="29" fill="#103F36"/>
+  <path fill="#FAFFF9" d="M29 24h67a5 5 0 0 1 5 5v14H49v14h33v18H49v25a5 5 0 0 1-5 5H29a5 5 0 0 1-5-5V29a5 5 0 0 1 5-5Z"/>
+  <path fill="#80DEC0" d="M24 44h9v14h-9zm0 26h9v14h-9z"/>
+  <circle cx="89" cy="88" r="26" stroke="#103F36" stroke-width="7" fill="#FFBE59"/>
+  <path d="m78 88 7 7 15-16" fill="none" stroke="#103F36" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

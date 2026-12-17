@@ -1,0 +1,68 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # 每月 1 日检查依赖有没有新公布的漏洞
+    - cron: "0 1 1 * *"
+permissions: { contents: read }
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  FINANCE_NO_KEYCHAIN: "1"
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      # 按 rust-toolchain.toml 安装
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: tools/check.sh
+
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-audit --version 0.23.0 --locked
+      # 有漏洞时失败；“不再维护”只提示
+      - run: cargo audit
+
+  docker:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -f deploy/Dockerfile -t eduhk-finance-server .
+      - name: 启动并检查健康状态
+        run: |
+          docker run -d --name finance eduhk-finance-server
+          for _ in $(seq 20); do
+            if docker exec finance finance-server healthcheck; then exit 0; fi
+            sleep 1
+          done
+          docker logs finance
+          exit 1
+
+  # macOS 和 Windows 的计费较高，只在 Pull Request 和手动运行时测试
+  desktop:
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-latest, windows-latest] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p finance-core -p finance-client -p finance-cli -p finance-i18n -p finance-secret

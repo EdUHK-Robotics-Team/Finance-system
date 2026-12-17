@@ -1,0 +1,18 @@
+/target
+/dist
+.DS_Store
+
+# 真实数据，绝不提交：数据库、凭证图片、备份、导出、日志、密钥
+/data
+/backups
+/deploy/data
+/deploy/backups
+evidence/
+before-restore-*/
+restoring-*/
+finance-export-*.zip
+*.db
+*.db-*
+*.partial
+*.log
+.env

@@ -1,0 +1,10 @@
+[package]
+name = "finance-i18n-macro"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+finance-i18n = { path = "../i18n" }

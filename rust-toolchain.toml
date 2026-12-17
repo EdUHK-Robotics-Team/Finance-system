@@ -1,0 +1,5 @@
+[toolchain]
+# 固定版本，避免新版检查规则让构建突然失败；升级时单独提交
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy"]

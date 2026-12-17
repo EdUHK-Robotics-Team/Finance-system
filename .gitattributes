@@ -1,0 +1,7 @@
+# 统一使用 LF，Windows 上检出也不变；脚本和测试样本依赖这一点
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.otf binary
+*.docx binary
+Cargo.lock linguist-generated

@@ -1,0 +1,47 @@
+use finance_core::*;
+use std::io::Read;
+
+fn sample(n_extra: usize) -> Vec<Payment> {
+    let sku = |v: &str, q, p: &str| Sku { specs: vec![Spec { name: "规格".into(), value: v.into() }], qty: q, unit_price: Some(p.parse().unwrap()), url: String::new() };
+    let mut p = Payment::new("a".into(), Kind::Reimburse, "2026-12-17".parse().unwrap());
+    p.seq = Some(34);
+    p.owner_name = "Stephen Zhang".into();
+    p.owner_abbr = "STE".into();
+    p.products = vec![
+        Product { title: "螺母 <304> & 垫片".into(), url: "https://item.taobao.com/1".into(), skus: vec![sku("M2", 10, "0.35"), sku("M3", 20, "0.5")] },
+        Product { title: "M2006 电机".into(), url: "https://item.taobao.com/2".into(), skus: vec![sku("P36", 1, "1199")] },
+    ];
+    p.delivery_fee = "8".parse().unwrap();
+    p.adjustment = "-5".parse().unwrap();
+    p.rate = Some("1.13".parse().unwrap());
+    p.rate_source = RateSource::Fallback;
+    p.rate_note = "未取得汇丰汇率".into();
+    let mut v = vec![p.clone()];
+    for i in 0..n_extra {
+        let mut q = p.clone();
+        q.seq = Some(35 + i as i64);
+        v.push(q);
+    }
+    v
+}
+
+#[test]
+fn docx_and_xlsx() {
+    let dir = std::env::var("EXPORT_OUT").ok();
+    for (name, extra) in [("one", 0), ("many", 11)] {
+        let ps = sample(extra);
+        let docx = fo_docx::export(&ps).unwrap();
+        let mut xml = String::new();
+        zip::ZipArchive::new(std::io::Cursor::new(&docx)).unwrap().by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
+        assert!(xml.contains(">34-delivery<") && xml.contains(">34-1.2<") && xml.contains("&lt;304&gt; &amp;"));
+        assert_eq!(xml.matches("</w:tr>").count(), 3 + 34.max(ps.len() * 5));
+        let xlsx = excel::export(&ps).unwrap();
+        if let Some(d) = &dir {
+            std::fs::write(format!("{d}/{name}.docx"), docx).unwrap();
+            std::fs::write(format!("{d}/{name}.xlsx"), xlsx).unwrap();
+        }
+    }
+    let mut p = sample(0);
+    p[0].rate = None;
+    assert!(fo_docx::export(&p).is_err());
+}

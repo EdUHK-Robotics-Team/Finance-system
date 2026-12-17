@@ -1,0 +1,17 @@
+[package]
+name = "finance-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+zip.workspace = true
+calamine = "0.40"
+csv = "1"
+encoding_rs = "0.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+jpeg-encoder = "0.6"
+rust_xlsxwriter = "0.106"

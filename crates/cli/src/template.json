@@ -1,0 +1,26 @@
+{
+  "kind": "reimburse",
+  "platform": "TB",
+  "date": "2026-12-17",
+  "currency": "CNY",
+  "pay_method": "alipay_hk",
+  "expected_total": "20.50",
+  "delivery_fee": "8.00",
+  "adjustment": "0",
+  "note": "",
+  "products": [
+    {
+      "title": "304不锈钢内六角螺丝钉圆柱头杯头螺栓加长螺杆m2m3m4m5m6m8【包邮】",
+      "title_verbatim": true,
+      "url": "https://item.taobao.com/item.htm?id=123456",
+      "skus": [
+        { "specs": ["M3", "10mm", "杯头"], "qty": 50, "unit_price": "0.25" }
+      ]
+    }
+  ],
+  "evidence": {
+    "delivered": [],
+    "payment": [],
+    "photo": []
+  }
+}

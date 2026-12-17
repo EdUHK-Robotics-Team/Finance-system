@@ -1,0 +1,33 @@
+name: eduhk-finance
+services:
+  server:
+    build: { context: .., dockerfile: deploy/Dockerfile }
+    image: eduhk-finance-server
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - data:/data
+      - ${BACKUP_PATH:-backups}:/backups
+    ports:
+      # 管理控制台只开放给服务器本机，经 SSH 隧道访问，不要改成 0.0.0.0。
+      - "127.0.0.1:8081:8081"
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  # 自动申请并续期 HTTPS 证书，需要域名指向本机并开放 80/443 端口。
+  caddy:
+    image: caddy:2-alpine
+    profiles: [https]
+    restart: unless-stopped
+    depends_on: [server]
+    command: caddy reverse-proxy --from ${DOMAIN:-localhost} --to server:8080
+    ports: ["80:80", "443:443"]
+    volumes: ["caddy:/data"]
+
+volumes:
+  data:
+  backups:
+  caddy:

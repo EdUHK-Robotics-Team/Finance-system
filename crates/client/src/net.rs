@@ -1,0 +1,446 @@
+//! 后台线程：同步、登录、压缩与导出。界面线程从不等待网络。
+use crate::{lang::{self, t, tr, Show}, store::Store};
+use anyhow::{anyhow, bail, Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use chrono::NaiveDate;
+use finance_core::*;
+use serde::{de::DeserializeOwned, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    path::PathBuf,
+    sync::{atomic::{AtomicBool, Ordering}, mpsc::{Receiver, Sender}, Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+pub enum Cmd {
+    Sync,
+    Action { id: String, action: Action, note: String },
+    Delete(String),
+    AddEvidence { payment: String, kind: EvidenceKind, files: Vec<PathBuf> },
+    DeleteEvidence(String),
+    FetchEvidence(String),
+    Fx(NaiveDate, Currency),
+    ManualRate(ManualRate),
+    SetBudget(Budget),
+    Pdf { id: String, to: PathBuf },
+    Export { ids: Vec<String>, dir: PathBuf, evidence: bool },
+    MarkPaid(Vec<String>),
+    Logout,
+}
+
+pub enum Msg {
+    LoggedIn(Session),
+    Synced { me: User, fx_alert: Option<String>, today_rate: RateInfo, budget: Option<Budget> },
+    Offline(String),
+    /// 缓存已改变，重新读取。
+    Changed,
+    Evidence(String),
+    Fx(RateInfo),
+    Info(String),
+    Error(String),
+    /// true 表示服务器拒绝了登录，而不是用户主动退出。
+    SessionEnded(bool),
+    Done,
+}
+
+/// 服务器明确拒绝（区别于网络不通）。
+#[derive(Debug)]
+struct Refused(u16, String);
+impl std::fmt::Display for Refused { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(&self.1) } }
+impl std::error::Error for Refused {}
+fn code(e: &anyhow::Error) -> Option<u16> { e.downcast_ref::<Refused>().map(|r| r.0) }
+
+/// 服务器限速、繁忙或空间不足：稍后重试即可。
+fn wait(e: &anyhow::Error) -> bool { matches!(code(e), Some(408 | 429 | 503 | 507)) }
+
+#[derive(Clone)]
+struct Api { base: String, token: String, agent: ureq::Agent }
+impl Api {
+    fn new(base: &str, token: &str) -> Self {
+        Api { base: base.trim_end_matches('/').into(), token: token.into(), agent: ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(8)).timeout(Duration::from_secs(60)).build() }
+    }
+    fn req(&self, method: &str, path: &str) -> ureq::Request {
+        self.agent.request(method, &format!("{}{path}", self.base)).set("Authorization", &format!("Bearer {}", self.token))
+    }
+    fn check(r: Result<ureq::Response, ureq::Error>) -> Result<ureq::Response> {
+        match r {
+            Ok(r) => Ok(r),
+            Err(ureq::Error::Status(c, r)) => Err(Refused(c, r.into_json::<ApiError>().map(|e| tr(&e.error)).unwrap_or(t!("服务器返回 {c}"))).into()),
+            Err(_) => Err(anyhow!("无法连接服务器")),
+        }
+    }
+    fn call<T: DeserializeOwned>(&self, method: &str, path: &str) -> Result<T> { Ok(Self::check(self.req(method, path).call())?.into_json()?) }
+    fn send<T: DeserializeOwned>(&self, method: &str, path: &str, body: impl Serialize) -> Result<T> { Ok(Self::check(self.req(method, path).send_json(body))?.into_json()?) }
+}
+
+pub struct Worker { pub store: Arc<Mutex<Store>>, pub tx: Sender<Msg>, pub ctx: eframe::egui::Context }
+
+impl Worker {
+    fn say(&self, m: Msg) { let _ = self.tx.send(m); self.ctx.request_repaint(); }
+    fn api(&self) -> Result<Api> {
+        let s = self.store.lock().unwrap();
+        Ok(Api::new(&s.get("server").context(t!("尚未登录"))?, &s.token().context(t!("尚未登录"))?))
+    }
+
+    pub fn run(self, rx: Receiver<Cmd>) {
+        for cmd in rx {
+            if let Err(e) = self.handle(cmd) {
+                match code(&e) {
+                    Some(401) => {
+                        if let Err(e) = self.store.lock().unwrap().revoke() { self.say(Msg::Error(format!("{e:#}"))); }
+                        self.say(Msg::SessionEnded(true));
+                    }
+                    Some(_) => self.say(Msg::Error(format!("{e:#}"))),
+                    None if e.to_string() == "无法连接服务器" => self.say(Msg::Offline(e.to_string())),
+                    None => self.say(Msg::Error(format!("{e:#}"))),
+                }
+            }
+            self.say(Msg::Done);
+        }
+    }
+
+    fn handle(&self, cmd: Cmd) -> Result<()> {
+        match cmd {
+            Cmd::Sync => self.sync(),
+            Cmd::Action { id, action, note } => {
+                self.sync()?;
+                self.act(&id, action, &note)?;
+                self.say(Msg::Info(t!("已{}", action.show())));
+                self.sync()
+            }
+            Cmd::MarkPaid(ids) => {
+                self.sync()?;
+                for id in &ids { self.act(id, Action::MarkPaid, "")?; }
+                self.say(Msg::Info(t!("已将 {} 笔标记为已报销", ids.len())));
+                self.sync()
+            }
+            Cmd::SetBudget(b) => {
+                let _: Budget = self.api()?.send("PUT", "/api/budget", b)?;
+                self.say(Msg::Info(t!("预算已保存").into()));
+                self.sync()
+            }
+            Cmd::Delete(id) => {
+                // 从未上传过的草稿只存在本地。
+                let synced = self.store.lock().unwrap().payment(&id)?.is_some_and(|(p, _)| p.version > 0);
+                if synced { self.api()?.call::<()>("DELETE", &format!("/api/payments/{id}"))?; }
+                self.store.lock().unwrap().remove(&id)?;
+                self.say(Msg::Changed);
+                Ok(())
+            }
+            Cmd::AddEvidence { payment, kind, files } => {
+                let mut errors = vec![];
+                for f in files {
+                    let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    match std::fs::read(&f).map_err(Into::into).and_then(|b| evidence::compress(&b)) {
+                        Ok(jpg) => { self.store.lock().unwrap().add_pending(&payment, kind, &jpg)?; self.say(Msg::Changed); }
+                        Err(e) => errors.push(format!("{name}：{}", tr(&e.to_string()))),
+                    }
+                }
+                if !errors.is_empty() { self.say(Msg::Error(errors.join("\n"))); }
+                self.sync()
+            }
+            Cmd::DeleteEvidence(id) => {
+                let local = self.store.lock().unwrap().pending()?.iter().any(|p| p.id == id);
+                if local { self.store.lock().unwrap().drop_pending(&id)?; }
+                else if let Some(p) = self.api()?.call::<Option<Payment>>("DELETE", &format!("/api/evidence/{id}"))? { self.store.lock().unwrap().pulled(&p)?; }
+                self.say(Msg::Changed);
+                Ok(())
+            }
+            Cmd::FetchEvidence(id) => { self.blob(&id)?; self.say(Msg::Evidence(id)); Ok(()) }
+            Cmd::Fx(date, ccy) => { self.say(Msg::Fx(self.api()?.call("GET", &format!("/api/fx?date={date}&currency={}", ccy.code()))?)); Ok(()) }
+            Cmd::ManualRate(m) => {
+                let n: usize = self.api()?.send("PUT", "/api/fx", &m)?;
+                self.say(Msg::Info(t!("汇率已保存，更新了 {n} 笔使用 Fallback 的申请")));
+                self.sync()
+            }
+            Cmd::Pdf { id, to } => {
+                let (p, _) = self.store.lock().unwrap().payment(&id)?.context(t!("找不到申请"))?;
+                let pdf = self.evidence_pdf(&p)?;
+                std::fs::write(&to, &pdf)?;
+                self.say(Msg::Info(t!("已导出 {}（{} KB）", to.display(), pdf.len() / 1024)));
+                Ok(())
+            }
+            Cmd::Export { ids, dir, evidence } => {
+                let mut ps = vec![];
+                for id in &ids { ps.push(self.store.lock().unwrap().payment(id)?.context(t!("找不到申请"))?.0); }
+                ps.sort_by_key(|p| p.seq);
+                let out = dir.join(format!("Finance-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+                std::fs::create_dir_all(&out)?;
+                std::fs::write(out.join("Finance.xlsx"), excel::export(&ps)?)?;
+                std::fs::write(out.join("FO_Attachment.docx"), fo_docx::export(&ps)?)?;
+                if evidence {
+                    for p in &ps { std::fs::write(out.join(format!("{}.pdf", p.code().unwrap_or_default())), self.evidence_pdf(p)?)?; }
+                }
+                self.say(Msg::Info(t!("已导出 {} 笔到 {}", ps.len(), out.display())));
+                let _ = open::that_detached(&out);
+                Ok(())
+            }
+            Cmd::Logout => {
+                if let Ok(api) = self.api() { let _ = api.call::<()>("POST", "/api/auth/logout"); }
+                self.store.lock().unwrap().wipe()?;
+                self.say(Msg::SessionEnded(false));
+                Ok(())
+            }
+        }
+    }
+
+    fn act(&self, id: &str, action: Action, note: &str) -> Result<()> {
+        let (p, dirty) = self.store.lock().unwrap().payment(id)?.context(t!("这笔申请已不存在，请查看列表"))?;
+        if dirty { bail!("{}", t!("修改还没有上传成功，请稍后再试")); }
+        let r: Payment = self.api()?.send("POST", &format!("/api/payments/{id}/action"), ActionRequest { action, note: note.into(), version: p.version })?;
+        self.store.lock().unwrap().pulled(&r)?;
+        self.say(Msg::Changed);
+        Ok(())
+    }
+
+    fn blob(&self, id: &str) -> Result<Vec<u8>> {
+        if let Some(b) = self.store.lock().unwrap().blob(id) { return Ok(b); }
+        let mut b = vec![];
+        Api::check(self.api()?.req("GET", &format!("/api/evidence/{id}")).call())?.into_reader().take(20_000_000).read_to_end(&mut b)?;
+        self.store.lock().unwrap().put_blob(id, &b)?;
+        Ok(b)
+    }
+
+    fn evidence_pdf(&self, p: &Payment) -> Result<Vec<u8>> {
+        let mut pages = vec![];
+        for k in EvidenceKind::ALL {
+            let title = match k { EvidenceKind::Delivered => "Delivery status", EvidenceKind::Payment => "Payment record", EvidenceKind::Photo => "Item photo" };
+            for e in p.evidence.iter().filter(|e| e.kind == *k) {
+                pages.push((format!("{}   {title}", p.code().unwrap_or_default()), self.blob(&e.id)?));
+            }
+        }
+        if pages.is_empty() { bail!("{}", t!("“{}”没有已上传的凭证图片", lang::title(p))); }
+        evidence::to_pdf(&pages)
+    }
+
+    fn sync(&self) -> Result<()> {
+        let api = self.api()?;
+        let mut full = false;
+        let mut busy = None;
+        // 1. 上传本地修改
+        let dirty: Vec<Payment> = self.store.lock().unwrap().payments()?.into_iter().filter(|x| x.1).map(|x| x.0).collect();
+        for mut p in dirty {
+            self.store.lock().unwrap().note_sent(&p)?;
+            let mut r = api.send::<Payment>("PUT", &format!("/api/payments/{}", p.id), &p);
+            if r.as_ref().is_err_and(|e| code(e) == Some(409)) {
+                // 可能是上次已经存好、只是回应在途中丢失；核对后接着上传，不当作冲突。
+                let all: SyncResponse = api.call("GET", "/api/sync?since=0")?;
+                let resumed = match all.payments.iter().find(|x| x.id == p.id) { Some(x) => self.store.lock().unwrap().resume(x)?, None => false };
+                if resumed {
+                    let Some((now, _)) = self.store.lock().unwrap().payment(&p.id)? else { continue };
+                    p = now;
+                    self.store.lock().unwrap().note_sent(&p)?;
+                    r = api.send("PUT", &format!("/api/payments/{}", p.id), &p);
+                }
+            }
+            match r {
+                Ok(r) => self.store.lock().unwrap().pushed(&p, &r)?,
+                Err(e) if wait(&e) => { busy = Some(e); break; }
+                Err(e) if code(&e) == Some(409) => {
+                    self.store.lock().unwrap().fork(&p.id)?;
+                    full = true;
+                    self.say(Msg::Error(t!("“{}”已在别处更新，你的修改已另存为“冲突副本”草稿", lang::title(&p))));
+                }
+                Err(e) if matches!(code(&e), Some(403 | 422)) => self.say(Msg::Error(t!("“{}”没有保存到服务器：{e}", lang::title(&p)))),
+                Err(e) => return Err(e),
+            }
+        }
+        // 2. 上传凭证
+        let pending = self.store.lock().unwrap().pending()?;
+        for e in pending {
+            let r = Api::check(api.req("PUT", &format!("/api/payments/{}/evidence/{}/{}", e.payment, e.kind.code(), e.id)).send_bytes(&e.jpeg));
+            match r {
+                Ok(r) => {
+                    let p: Payment = r.into_json()?;
+                    let s = self.store.lock().unwrap();
+                    s.put_blob(&e.id, &e.jpeg)?;
+                    s.drop_pending(&e.id)?;
+                    s.pulled(&p)?;
+                }
+                // 内容留在队列，下次同步再试；不影响接收别人的更新。
+                Err(x) if wait(&x) => { busy = Some(x); break; }
+                // 404：所属申请尚未上传成功，留在队列。
+                Err(x) if code(&x) == Some(404) => {}
+                Err(x) if code(&x) == Some(422) => {
+                    self.store.lock().unwrap().drop_pending(&e.id)?;
+                    self.say(Msg::Error(t!("{} 未能上传：{x}", e.kind.show())));
+                }
+                Err(x) => return Err(x),
+            }
+        }
+        // 3. 拉取变化
+        let (rev, epoch, role) = { let s = self.store.lock().unwrap(); (s.get("rev").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0), s.get("epoch").unwrap_or_default(), s.get("role").unwrap_or_default()) };
+        let mut since = if full { 0 } else { rev };
+        let mut r: SyncResponse = api.call("GET", &format!("/api/sync?since={since}"))?;
+        let now_role = format!("{}:{}", r.me.id, r.me.is_finance);
+        if since != 0 && (r.epoch != epoch || r.rev < since || now_role != role) {
+            since = 0;
+            r = api.call("GET", "/api/sync?since=0")?;
+        }
+        {
+            let s = self.store.lock().unwrap();
+            for p in &r.payments { s.pulled(p)?; }
+            for id in &r.deleted { s.remove(id)?; }
+            if since == 0 { s.retain(&r.payments)?; }
+            s.set("rev", &r.rev.to_string())?;
+            s.set("epoch", &r.epoch)?;
+            s.set("role", &now_role)?;
+            s.set("me", &serde_json::to_string(&r.me)?)?;
+            s.set("budget", &serde_json::to_string(&r.budget)?)?;
+        }
+        self.say(Msg::Changed);
+        self.say(Msg::Synced { me: r.me, fx_alert: r.fx_alert, today_rate: r.today_rate, budget: r.budget });
+        busy.map_or(Ok(()), Err)
+    }
+}
+
+fn random() -> String { URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>()) }
+
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (vec![], 0);
+    while i < b.len() {
+        match (b[i], s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(x)) => { out.push(x); i += 3; }
+            (b'+', _) => { out.push(b' '); i += 1; }
+            (c, _) => { out.push(c); i += 1; }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 在系统浏览器里登录 Google，经 127.0.0.1 回调取回授权码，再交给服务器换取会话。
+pub fn google_login(server: &str, cancel: &AtomicBool) -> Result<Session> {
+    let api = Api::new(server, "");
+    let cfg: AuthConfig = api.call("GET", "/api/auth/config")?;
+    if cfg.client_id.is_empty() { bail!("{}", t!("服务器尚未配置 Google 登录，请联系管理员")); }
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    l.set_nonblocking(true)?;
+    let redirect_uri = format!("http://127.0.0.1:{}/", l.local_addr()?.port());
+    let (state, nonce, verifier) = (random(), random(), random());
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
+    let url = format!("https://accounts.google.com/o/oauth2/v2/auth?response_type=code&scope=openid%20email%20profile&prompt=select_account&code_challenge_method=S256&client_id={}&redirect_uri={}&state={state}&nonce={nonce}&code_challenge={challenge}",
+        bom::pct(&cfg.client_id), bom::pct(&redirect_uri));
+    open::that_detached(url).context(t!("无法打开浏览器"))?;
+    let code = wait_code(&l, &state, cancel, Duration::from_secs(300))?;
+    api.send("POST", "/api/auth/google", GoogleLogin { code, verifier, redirect_uri, nonce })
+}
+
+/// 应急口令：先向服务器确认身份，再改动本机数据。
+pub fn token_login(server: &str, token: &str) -> Result<Session> {
+    let r: SyncResponse = Api::new(server, token).call("GET", &format!("/api/sync?since={}", i64::MAX))?;
+    Ok(Session { token: token.into(), user: r.me })
+}
+
+fn wait_code(l: &TcpListener, state: &str, cancel: &AtomicBool, limit: Duration) -> Result<String> {
+    let start = Instant::now();
+    loop {
+        if cancel.load(Ordering::Relaxed) { bail!("{}", t!("已取消登录")); }
+        if start.elapsed() > limit { bail!("{}", t!("登录超时，请重试")); }
+        let Ok((mut s, _)) = l.accept() else { std::thread::sleep(Duration::from_millis(100)); continue };
+        s.set_nonblocking(false)?;
+        s.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut line = String::new();
+        if BufReader::new(s.try_clone()?).take(8192).read_line(&mut line).is_err() { continue; }
+        let query = line.split(' ').nth(1).and_then(|p| p.split_once('?')).map(|x| x.1).unwrap_or("");
+        let get = |k: &str| query.split('&').find_map(|kv| kv.split_once('=').filter(|x| x.0 == k).map(|x| unescape(x.1)));
+        let ours = get("state").as_deref() == Some(state);
+        let text = if !ours { t!("请求不匹配") } else if get("code").is_some() { t!("登录完成，可以关闭此页面并返回 Finance。") } else { t!("登录已取消。") };
+        let body = format!("<!doctype html><meta charset=utf-8><title>Finance</title><body style='font:18px system-ui;display:grid;place-items:center;height:90vh;color:#2b3632'>{text}");
+        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        if !ours { continue; } // favicon 或其他程序的请求
+        return get("code").context(t!("登录已取消"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 服务器存好了内容，但回应丢失：重传不能产生“冲突副本”。
+    #[test]
+    fn lost_reply_does_not_create_a_conflict_copy() {
+        std::env::set_var("FINANCE_NO_KEYCHAIN", "1");
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let me = User { id: 1, email: "a@x.hk".into(), name: "A".into(), abbr: "A".into(), is_finance: false, is_admin: false };
+        let (user, db) = (me.clone(), Arc::new(Mutex::new(None::<Payment>)));
+        let saved = db.clone();
+        std::thread::spawn(move || {
+            let mut drop_next = true;
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let (mut first, mut len) = (String::new(), 0);
+                r.read_line(&mut first).unwrap();
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    if let Some(n) = h.to_lowercase().strip_prefix("content-length:") { len = n.trim().parse().unwrap(); }
+                    if h.trim().is_empty() { break; }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                let mut db = saved.lock().unwrap();
+                let (status, out) = if first.starts_with("PUT") {
+                    let mut p: Payment = serde_json::from_slice(&body).unwrap();
+                    if db.as_ref().map_or(0, |x| x.version) != p.version { (409, serde_json::to_string(&ApiError { error: "冲突".into() }).unwrap()) }
+                    else {
+                        p.version += 1;
+                        p.owner_id = 1;
+                        *db = Some(p.clone());
+                        if std::mem::take(&mut drop_next) { continue; }
+                        (200, serde_json::to_string(&p).unwrap())
+                    }
+                } else {
+                    let rate = RateInfo { date: "2026-12-18".parse().unwrap(), currency: Currency::Cny, rate: None, source: RateSource::Pending, note: String::new() };
+                    (200, serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me: user.clone(), payments: db.iter().cloned().collect(), deleted: vec![], fx_alert: None, today_rate: rate, budget: None }).unwrap())
+                };
+                let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("fin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::open(&dir.join("cache.db")).unwrap();
+        store.sign_in(&base, &me, "t").unwrap();
+        let mut p = Payment::new(uuid::Uuid::new_v4().to_string(), Kind::Reimburse, "2026-12-18".parse().unwrap());
+        p.note = "第一版".into();
+        store.save_local(&p).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let w = Worker { store: Arc::new(Mutex::new(store)), tx, ctx: Default::default() };
+        assert!(w.sync().is_err(), "第一次的回应丢失");
+        p.note = "断线后又改了".into();
+        w.store.lock().unwrap().save_local(&p).unwrap();
+        w.sync().unwrap();
+        let l = w.store.lock().unwrap().payments().unwrap();
+        assert_eq!((l.len(), l[0].0.id == p.id, l[0].0.note.as_str(), l[0].0.version, l[0].1), (1, true, "断线后又改了", 2, false));
+        assert_eq!(db.lock().unwrap().as_ref().unwrap().note, "断线后又改了");
+
+        // 真正被别处改过时，仍然另存副本
+        db.lock().unwrap().as_mut().unwrap().version = 9;
+        db.lock().unwrap().as_mut().unwrap().note = "别的电脑改的".into();
+        p.note = "本机改的".into();
+        w.store.lock().unwrap().save_local(&p).unwrap();
+        w.sync().unwrap();
+        let mut notes: Vec<String> = w.store.lock().unwrap().payments().unwrap().into_iter().map(|x| x.0.note).collect();
+        notes.sort();
+        assert_eq!(notes, ["[冲突副本] 本机改的", "别的电脑改的"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn loopback_callback() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let t = std::thread::spawn(move || {
+            ureq::get(&format!("{base}/favicon.ico")).call().unwrap();
+            ureq::get(&format!("{base}/?state=wrong&code=evil")).call().unwrap();
+            ureq::get(&format!("{base}/?state=s1&code=4%2F0Ab-c")).call().unwrap();
+        });
+        assert_eq!(wait_code(&l, "s1", &AtomicBool::new(false), Duration::from_secs(5)).unwrap(), "4/0Ab-c");
+        t.join().unwrap();
+        assert!(wait_code(&l, "s1", &AtomicBool::new(true), Duration::from_secs(5)).is_err());
+    }
+}

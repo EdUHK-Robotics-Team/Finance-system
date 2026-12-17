@@ -1,0 +1,321 @@
+//! 启动真实的服务端进程，走完整业务流程。汇率接口用本地假服务代替。
+use finance_core::*;
+use serde_json::{json, Value};
+use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc, Mutex}, time::Duration};
+
+const BIN: &str = env!("CARGO_BIN_EXE_finance-server");
+
+struct Server { child: Child, api: String, admin: String, dir: PathBuf, fx_up: Arc<Mutex<bool>>, fx_url: String }
+impl Drop for Server { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
+
+fn fake_hsbc(up: Arc<Mutex<bool>>) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", l.local_addr().unwrap());
+    std::thread::spawn(move || for s in l.incoming() {
+        let mut s = s.unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut line = String::new();
+        while r.read_line(&mut line).unwrap_or(0) > 2 { line.clear(); }
+        let at = chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap()).format("%Y-%m-%d %H:%M:%S +0800").to_string();
+        let body = json!({"detailRates":[{"ccy":"CNY","lastUpdateDate":at,"ttSelRt":"1.17390"},{"ccy":"USD","lastUpdateDate":at,"ttSelRt":"7.8671"}]}).to_string();
+        let code = if *up.lock().unwrap() { "200 OK" } else { "503 Unavailable" };
+        let _ = write!(s, "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    });
+    url
+}
+
+fn cmd(dir: &Path, fx: &str) -> Command {
+    let mut c = Command::new(BIN);
+    c.env("DATA_DIR", dir.join("data")).env("BACKUP_DIR", dir.join("backups")).env("HSBC_URL", fx);
+    c
+}
+fn run(dir: &Path, args: &[&str]) -> String {
+    let o = cmd(dir, "http://127.0.0.1:1").args(args).output().unwrap();
+    assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8(o.stdout).unwrap().trim().into()
+}
+
+fn start(dir: PathBuf, fx_up: Arc<Mutex<bool>>, fx_url: String) -> Server { start_with(dir, fx_up, fx_url, &[]) }
+fn start_with(dir: PathBuf, fx_up: Arc<Mutex<bool>>, fx_url: String, env: &[(&str, &str)]) -> Server {
+    let port = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let (a, b) = (port(), port());
+    let child = cmd(&dir, &fx_url).envs(env.iter().copied()).env("LISTEN", &a).env("ADMIN_LISTEN", &b).stdout(Stdio::null()).spawn().unwrap();
+    let s = Server { child, api: format!("http://{a}"), admin: format!("http://{b}"), dir, fx_up, fx_url };
+    for _ in 0..100 {
+        if ureq::get(&format!("{}/healthz", s.api)).call().is_ok() { return s; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("服务没有启动");
+}
+
+fn req(s: &Server, token: &str, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+    let r = ureq::request(method, &format!("{}{path}", s.api)).set("Authorization", &format!("Bearer {token}"));
+    let r = match body { Some(b) => r.send_json(b), None => r.call() };
+    let r = match r { Ok(r) | Err(ureq::Error::Status(_, r)) => r, Err(e) => panic!("{e}") };
+    (r.status(), r.into_json().unwrap_or(Value::Null))
+}
+fn pay(v: Value) -> Payment { serde_json::from_value(v).unwrap() }
+fn act(s: &Server, t: &str, p: &Payment, a: Action, note: &str) -> (u16, Value) {
+    req(s, t, "POST", &format!("/api/payments/{}/action", p.id), Some(json!(ActionRequest { action: a, note: note.into(), version: p.version })))
+}
+fn today() -> chrono::NaiveDate { chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap()).date_naive() }
+fn draft(kind: Kind) -> Payment {
+    let mut p = Payment::new(uuid::Uuid::new_v4().to_string(), kind, today());
+    let sku = |v: &str, q, u: &str| Sku { specs: vec![Spec { name: "规格".into(), value: v.into() }], qty: q, unit_price: Some(u.parse().unwrap()), url: String::new() };
+    p.products = vec![
+        Product { title: "螺母".into(), url: "https://item.taobao.com/1".into(), skus: vec![sku("M2", 10, "0.35"), sku("M3", 2, "1")] },
+        Product { title: "电机".into(), url: "https://item.taobao.com/2".into(), skus: vec![sku("2006", 1, "199")] }];
+    p.delivery_fee = "8".parse().unwrap();
+    p
+}
+fn upload(s: &Server, t: &str, p: &Payment, k: EvidenceKind, bytes: &[u8]) -> (u16, Value) {
+    let r = ureq::put(&format!("{}/api/payments/{}/evidence/{}/{}", s.api, p.id, k.code(), uuid::Uuid::new_v4())).set("Authorization", &format!("Bearer {t}")).send_bytes(bytes);
+    let r = match r { Ok(r) | Err(ureq::Error::Status(_, r)) => r, Err(e) => panic!("{e}") };
+    (r.status(), r.into_json().unwrap_or(Value::Null))
+}
+const JPG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+
+#[test]
+#[allow(clippy::result_large_err)]
+fn full_workflow() {
+    let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
+    let up = Arc::new(Mutex::new(false));
+    let fx = fake_hsbc(up.clone());
+    run(&dir, &["add-user", "ste@s.eduhk.hk", "Stephen Zhang"]);
+    run(&dir, &["add-user", "fin@s.eduhk.hk", "Fiona Chan", "finance"]);
+    run(&dir, &["add-user", "bob@s.eduhk.hk", "Bob Lee"]);
+    run(&dir, &["add-user", "adm@s.eduhk.hk", "Ada Wong", "admin"]);
+    let [ste, fin, bob] = ["ste", "fin", "bob"].map(|u| run(&dir, &["client-token", &format!("{u}@s.eduhk.hk")]));
+    let s = start(dir, up, fx);
+    let sync = |t: &str, since: i64| -> SyncResponse { let (c, v) = req(&s, t, "GET", &format!("/api/sync?since={since}"), None); assert_eq!(c, 200, "{v}"); serde_json::from_value(v).unwrap() };
+
+    // 未登录
+    assert_eq!(req(&s, "nope", "GET", "/api/sync", None).0, 401);
+    // 汇率不可用：所有人都能看到提醒
+    let r = sync(&ste, 0);
+    assert!(r.fx_alert.unwrap().contains("1.13"));
+    assert!(sync(&bob, 0).fx_alert.is_some());
+
+    // 报销草稿 → 提交 → 待补凭证，用 Fallback 锁定
+    let d = draft(Kind::Reimburse);
+    let path = format!("/api/payments/{}", d.id);
+    let mut forged = d.clone();
+    forged.status = Status::Approved; forged.seq = Some(99); forged.rate = Some("9".parse().unwrap());
+    let (c, v) = req(&s, &ste, "PUT", &path, Some(json!(forged)));
+    assert_eq!(c, 200, "{v}");
+    let p = pay(v);
+    assert_eq!((p.status, p.seq, p.rate, p.version), (Status::Draft, None, None, 1), "服务端字段不可伪造");
+    assert!(sync(&fin, 0).payments.is_empty(), "草稿对财务不可见");
+    assert_eq!(req(&s, &bob, "PUT", &path, Some(json!(p))).0, 403);
+    let stale = p.clone();
+    let (c, v) = act(&s, &ste, &p, Action::Submit, "");
+    assert_eq!(c, 200, "{v}");
+    let p = pay(v);
+    assert_eq!((p.status, p.seq, p.rate_source), (Status::AwaitingEvidence, Some(1), RateSource::Fallback));
+    assert_eq!(p.code().unwrap(), format!("{}-TB-STE-1", today().format("%Y%m%d")));
+    assert_eq!(req(&s, &ste, "PUT", &path, Some(json!(stale))).0, 409, "旧版本不能覆盖");
+    assert_eq!(req(&s, &ste, "DELETE", &path, None).0, 422);
+
+    // 凭证：缺一不可，旁人不可见
+    assert_eq!(upload(&s, &ste, &p, EvidenceKind::Photo, b"GIF89a").0, 422);
+    assert_eq!(upload(&s, &bob, &p, EvidenceKind::Photo, JPG).0, 404);
+    assert_eq!(upload(&s, &ste, &p, EvidenceKind::Delivered, &[JPG, b"a"].concat()).0, 200);
+    let dup = pay(upload(&s, &ste, &p, EvidenceKind::Payment, &[JPG, b"a"].concat()).1);
+    assert!(act(&s, &ste, &p, Action::Submit, "").1["error"].as_str().unwrap().contains("同一张图片"));
+    assert_eq!(req(&s, &ste, "DELETE", &format!("/api/evidence/{}", dup.evidence[1].id), None).0, 200);
+    assert_eq!(upload(&s, &ste, &p, EvidenceKind::Payment, &[JPG, b"b"].concat()).0, 200);
+    let (c, v) = act(&s, &ste, &p, Action::Submit, "");
+    assert_eq!(c, 422);
+    assert!(v["error"].as_str().unwrap().contains("实物照片"));
+    let p = pay(upload(&s, &ste, &p, EvidenceKind::Photo, JPG).1);
+    let ev = format!("/api/evidence/{}", p.evidence[0].id);
+    assert_eq!(req(&s, &bob, "GET", &ev, None).0, 404);
+    assert_eq!(req(&s, &fin, "GET", &ev, None).0, 200);
+    let p = pay(act(&s, &ste, &p, Action::Submit, "").1);
+    assert_eq!(p.status, Status::FinalReview);
+
+    // 补录汇率：尚未通过的 Fallback 申请自动更正，财务手上的旧版本失效
+    let old = p.clone();
+    let m = json!(ManualRate { date: today(), currency: Currency::Cny, rate: "1.1739".parse().unwrap(), note: "汇丰网页".into() });
+    assert_eq!(req(&s, &ste, "PUT", "/api/fx", Some(m.clone())).0, 403);
+    assert_eq!(req(&s, &fin, "PUT", "/api/fx", Some(m)).1, json!(1));
+    let p = sync(&fin, old.rev).payments.pop().unwrap();
+    assert_eq!((p.rate_source, p.total_hkd(p.rate).unwrap().to_string()), (RateSource::Manual, "249.46".into()));
+    assert!(sync(&ste, 0).fx_alert.is_none());
+    assert_eq!(act(&s, &fin, &old, Action::Approve, "").0, 409);
+
+    // 审批
+    assert_eq!(act(&s, &ste, &p, Action::Approve, "").0, 422);
+    assert_eq!(act(&s, &bob, &p, Action::Approve, "").0, 404);
+    let p = pay(act(&s, &fin, &p, Action::Approve, "").1);
+    assert_eq!(p.status, Status::Approved);
+    assert_eq!(upload(&s, &ste, &p, EvidenceKind::Photo, JPG).0, 422, "通过后凭证冻结");
+    let p = pay(act(&s, &fin, &p, Action::MarkPaid, "").1);
+    assert_eq!(p.status, Status::Paid);
+
+    // 美元没有汇率时不能套用 1.13
+    let mut u = draft(Kind::Purchase);
+    u.currency = Currency::Usd;
+    let u = pay(req(&s, &ste, "PUT", &format!("/api/payments/{}", u.id), Some(json!(u))).1);
+    let (c, v) = act(&s, &ste, &u, Action::Submit, "");
+    assert_eq!(c, 422, "{v}");
+    *s.fx_up.lock().unwrap() = true;
+
+    // 采购：批准后才进入待补凭证
+    let d2 = draft(Kind::Purchase);
+    let q = pay(req(&s, &ste, "PUT", &format!("/api/payments/{}", d2.id), Some(json!(d2))).1);
+    let q = pay(act(&s, &ste, &q, Action::Submit, "").1);
+    assert_eq!((q.status, q.seq), (Status::Submitted, Some(2)));
+    assert_eq!(act(&s, &fin, &q, Action::Return, "").0, 422, "退回必须写原因");
+    let q = pay(act(&s, &fin, &q, Action::Approve, "").1);
+    assert!(q.status == Status::AwaitingEvidence && q.purchase_approved && q.approved_hkd.is_some());
+
+    // 财务成员可以审核自己的申请：采购批准、终审、标记报销
+    let d3 = draft(Kind::Purchase);
+    let o = pay(req(&s, &fin, "PUT", &format!("/api/payments/{}", d3.id), Some(json!(d3))).1);
+    let o = pay(act(&s, &fin, &o, Action::Submit, "").1);
+    let o = pay(act(&s, &fin, &o, Action::Approve, "").1);
+    assert_eq!(o.status, Status::AwaitingEvidence);
+    for (k, b) in EvidenceKind::ALL.iter().zip([b"x", b"y", b"z"]) { assert_eq!(upload(&s, &fin, &o, *k, &[JPG, b].concat()).0, 200); }
+    let o = pay(act(&s, &fin, &o, Action::Submit, "").1);
+    let o = pay(act(&s, &fin, &o, Action::Approve, "").1);
+    assert_eq!(o.status, Status::Approved);
+    assert_eq!(pay(act(&s, &fin, &o, Action::MarkPaid, "").1).status, Status::Paid);
+
+    // 预算：只有财务能设置和看到
+    let b = json!({"total": "20000", "since": today()});
+    assert_eq!(req(&s, &ste, "PUT", "/api/budget", Some(b.clone())).0, 403);
+    assert_eq!(req(&s, &fin, "PUT", "/api/budget", Some(json!({"total": "-1", "since": today()}))).0, 422);
+    assert_eq!(req(&s, &fin, "PUT", "/api/budget", Some(b)).0, 200);
+    assert!(sync(&ste, 0).budget.is_none());
+    let r = sync(&fin, 0);
+    assert_eq!(r.budget.unwrap().total, "20000".parse().unwrap());
+    let sum = budget_summary(None, &r.payments);
+    assert!(sum.paid > "0".parse().unwrap() && sum.pending_count == 1, "{sum:?}");
+
+    // 别人不能用相同的 ID 覆盖已有申请
+    let mut clash = draft(Kind::Reimburse);
+    clash.id = p.id.clone();
+    assert_eq!(req(&s, &bob, "PUT", &format!("/api/payments/{}", p.id), Some(json!(clash))).0, 403);
+
+    // 每次上传后自动备份，且只保留最近 2 份上传备份
+    let uploads = || -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(s.dir.join("backups")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.ends_with("-upload.db")).collect();
+        v.sort();
+        v
+    };
+    for _ in 0..3 {
+        let last = uploads().pop();
+        let x = draft(Kind::Reimburse);
+        assert_eq!(req(&s, &bob, "PUT", &format!("/api/payments/{}", x.id), Some(json!(x))).0, 200);
+        let mut saved = false;
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(n) = uploads().pop().filter(|n| Some(n) != last.as_ref()) {
+                let c = rusqlite::Connection::open(s.dir.join("backups").join(n)).unwrap();
+                saved = c.query_row("SELECT count(*) FROM payments WHERE id=?1", [&x.id], |r| r.get::<_, i64>(0)).unwrap() == 1;
+                if saved { break; }
+            }
+        }
+        assert!(saved, "上传后没有及时备份");
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(uploads().len(), 2);
+
+    // 管理控制台
+    let jar = run(&s.dir, &["admin-token", "adm@s.eduhk.hk"]);
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
+    let login = |origin: &str, tok: &str| agent.post(&format!("{}/login", s.admin)).set("Origin", origin).send_form(&[("token", tok)]);
+    assert_eq!(login("http://evil.example", &jar).unwrap_err().into_response().unwrap().status(), 403);
+    let r = login(&s.admin, &jar).unwrap();
+    let cookie = r.header("set-cookie").unwrap().split(';').next().unwrap().to_string();
+    assert!(login(&s.admin, &jar).is_err(), "口令只能用一次");
+    let home = agent.get(&format!("{}/", s.admin)).call().unwrap().into_string().unwrap();
+    assert!(!home.contains("ste@s.eduhk.hk"));
+    let home = agent.get(&format!("{}/", s.admin)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
+    assert!(home.contains("ste@s.eduhk.hk"));
+    let r = agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(&[("do", "import"), ("csv", "new@s.eduhk.hk,Steven Zhang\n")]).unwrap();
+    assert_eq!(r.status(), 303);
+    assert!(agent.get(&format!("{}/", s.admin)).set("Cookie", &cookie).call().unwrap().into_string().unwrap().contains("value=\"STZ\""));
+    let mut zip = vec![];
+    agent.post(&format!("{}/export", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).call().unwrap().into_reader().read_to_end(&mut zip).unwrap();
+    let file = s.dir.join("export.zip");
+    std::fs::write(&file, zip).unwrap();
+
+    // 恢复：从导出包重建到全新目录，再从备份目录重建
+    let before = sync(&ste, 0);
+    let db = run(&s.dir, &["backup"]);
+    let blocked = cmd(&s.dir, "x").args(["restore", file.to_str().unwrap()]).output().unwrap();
+    assert!(!blocked.status.success(), "运行中不允许恢复");
+    let (up, url) = (s.fx_up.clone(), s.fx_url.clone());
+    for (i, src) in [file.to_str().unwrap(), db.as_str()].into_iter().enumerate() {
+        let d = s.dir.join(format!("restored{i}"));
+        run(&d, &["restore", src]);
+        let t = run(&d, &["client-token", "ste@s.eduhk.hk"]);
+        let s2 = start(d, up.clone(), url.clone());
+        let after: SyncResponse = serde_json::from_value(req(&s2, &t, "GET", "/api/sync", None).1).unwrap();
+        assert_eq!(after.payments, before.payments);
+        assert_ne!(after.epoch, before.epoch);
+        assert_eq!(req(&s2, &t, "GET", &ev, None).0, 200);
+    }
+    let dir = s.dir.clone();
+    drop(s);
+    run(&dir, &["restore", file.to_str().unwrap()]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[allow(clippy::result_large_err)]
+fn abuse_and_failures_are_contained() {
+    let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
+    let up = Arc::new(Mutex::new(true));
+    let fx = fake_hsbc(up.clone());
+    run(&dir, &["add-user", "ste@s.eduhk.hk", "Stephen Zhang"]);
+    run(&dir, &["add-user", "adm@s.eduhk.hk", "Ada Wong", "admin"]);
+    let ste = run(&dir, &["client-token", "ste@s.eduhk.hk"]);
+    let s = start_with(dir.clone(), up, fx, &[("USER_QUOTA_MB", "1")]);
+
+    // 一次性口令：并发提交也只有一个成功
+    for _ in 0..4 {
+        let tok = run(&dir, &["admin-token", "adm@s.eduhk.hk"]);
+        let gate = std::sync::Barrier::new(5);
+        let won: usize = std::thread::scope(|sc| {
+            let h: Vec<_> = (0..5).map(|_| sc.spawn(|| {
+                let agent = ureq::AgentBuilder::new().redirects(0).build();
+                gate.wait();
+                agent.post(&format!("{}/login", s.admin)).set("Origin", &s.admin).send_form(&[("token", &tok)]).is_ok_and(|r| r.status() == 303) as usize
+            })).collect();
+            h.into_iter().map(|x| x.join().unwrap()).sum()
+        });
+        assert_eq!(won, 1);
+    }
+
+    // 未登录者的图片在接收内容前就被拒绝；配额用完后拒绝但不影响其他功能
+    let d = draft(Kind::Reimburse);
+    let p = pay(req(&s, &ste, "PUT", &format!("/api/payments/{}", d.id), Some(json!(d))).1);
+    assert_eq!(upload(&s, "nope", &p, EvidenceKind::Photo, JPG).0, 401);
+    assert_eq!(upload(&s, &ste, &p, EvidenceKind::Photo, JPG).0, 200);
+    let big = [JPG, &vec![7u8; 1 << 20]].concat();
+    assert_eq!(upload(&s, &ste, &p, EvidenceKind::Payment, &big).0, 507);
+    assert_eq!(req(&s, &ste, "GET", "/api/sync", None).0, 200);
+
+    // 登录限速
+    let body = json!({"code": "x", "verifier": "x", "redirect_uri": "http://127.0.0.1:1/", "nonce": "x"});
+    let codes: Vec<u16> = (0..22).map(|_| req(&s, "", "POST", "/api/auth/google", Some(body.clone())).0).collect();
+    assert_eq!((codes[0], codes[19], codes[21]), (403, 403, 429));
+
+    // 凭证复制不全时，备份目录里不能出现看似正常的备份
+    drop(s);
+    let b = dir.join("backups");
+    let dbs = || std::fs::read_dir(&b).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".db")).count();
+    let (before, ev) = (dbs(), dir.join("data/evidence"));
+    let _ = std::fs::remove_dir_all(b.join("evidence"));
+    std::fs::rename(&ev, dir.join("hidden")).unwrap();
+    assert!(!cmd(&dir, "x").arg("backup").output().unwrap().status.success());
+    assert_eq!(dbs(), before);
+    std::fs::rename(dir.join("hidden"), &ev).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    run(&dir, &["backup"]);
+    assert!(std::fs::read_dir(&b).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".partial")));
+    std::fs::remove_dir_all(dir).unwrap();
+}

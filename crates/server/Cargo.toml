@@ -1,0 +1,23 @@
+[package]
+name = "finance-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+finance-core.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+rand.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+uuid.workspace = true
+zip.workspace = true
+axum = "0.8"
+rustix = { version = "1", features = ["fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "fs", "macros", "sync"] }
+tokio-util = { version = "0.7", features = ["io"] }

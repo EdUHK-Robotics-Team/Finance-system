@@ -1,0 +1,90 @@
+name: release
+on:
+  push: { tags: ["v*"] }
+  # 手动运行只生成安装包，不建 Release
+  workflow_dispatch:
+permissions: { contents: read }
+env:
+  CARGO_TERM_COLOR: always
+  # 在仓库 Settings → Variables 设置后，客户端会预填服务器地址
+  FINANCE_SERVER_URL: ${{ vars.FINANCE_SERVER_URL }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: 标签必须与 Cargo.toml 的版本一致
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$VER" ]; then
+            echo "标签 $GITHUB_REF_NAME 与版本 $VER 不一致" >&2
+            exit 1
+          fi
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: tools/check.sh
+
+  debian:
+    needs: check
+    strategy:
+      matrix: { os: [ubuntu-24.04, ubuntu-24.04-arm] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    # 在 Debian 12 中编译，使安装包兼容 Debian 12 及以上
+    container: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --release --locked -p finance-client -p finance-cli
+      - run: packaging/build-deb.sh
+      - uses: actions/upload-artifact@v7
+        with: { name: "deb-${{ matrix.os }}", path: dist/*.deb, if-no-files-found: error }
+
+  macos:
+    needs: check
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: packaging/build-macos.sh
+      - uses: actions/upload-artifact@v7
+        with: { name: macos, path: dist/*.dmg, if-no-files-found: error }
+
+  windows:
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env: { RUSTFLAGS: "-C target-feature=+crt-static" }
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --release --locked -p finance-client -p finance-cli
+      - name: 打包
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          $dir = "dist/EdUHK Robotics Finance"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item target/release/eduhk-finance.exe, target/release/eduhk-finance-cli.exe $dir
+          Compress-Archive -Path $dir -DestinationPath "dist/EdUHK-Finance_${ver}_windows_x64.zip"
+      - uses: actions/upload-artifact@v7
+        with: { name: windows, path: dist/*.zip, if-no-files-found: error }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [debian, macos, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: { contents: write }
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { path: files, merge-multiple: true }
+      - name: 建立草稿 Release，人工检查后再发布
+        run: |
+          cd files
+          sha256sum -- * > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes --title "$GITHUB_REF_NAME" -- *

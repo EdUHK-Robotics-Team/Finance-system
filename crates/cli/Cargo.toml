@@ -1,0 +1,21 @@
+[package]
+name = "finance-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "eduhk-finance-cli"
+path = "src/main.rs"
+
+[dependencies]
+finance-core.workspace = true
+finance-secret = { path = "../secret" }
+anyhow.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+uuid.workspace = true
+dirs = "6"

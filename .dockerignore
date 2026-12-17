@@ -1,0 +1,9 @@
+# 只放行编译服务端需要的文件；其余一律不送进构建过程。
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+crates/client/assets
+**/.DS_Store
+**/.env
+**/*.db

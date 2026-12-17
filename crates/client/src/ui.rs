@@ -1,0 +1,709 @@
+use crate::{lang::{self, t, tr, tr_record, Show}, settings::Prefs, net::{self, Cmd, Msg, Worker}, store::Store, theme::*};
+use chrono::NaiveDate;
+use eframe::egui::{self, *};
+use finance_core::*;
+use rust_decimal::Decimal;
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::{atomic::{AtomicBool, Ordering}, mpsc::{channel, Receiver, Sender}, Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, PartialEq)]
+pub enum Page { Mine, Review, Budget, Export, Team, Settings, Detail(String) }
+
+pub struct BomImport { pub file: String, pub bom: bom::Bom, pub boards: u32 }
+
+pub struct App {
+    pub store: Arc<Mutex<Store>>,
+    pub tx: Sender<Cmd>,
+    msgs: Receiver<Msg>,
+    msg_tx: Sender<Msg>,
+    pub me: Option<User>,
+    pub list: Vec<(Payment, bool)>,
+    pub pending: Vec<(String, String, EvidenceKind)>,
+    pub page: Page,
+    pub back: Page,
+    pub edit: Option<Payment>,
+    pub note: String,
+    pub bom: Option<BomImport>,
+    pub confirm_delete: bool,
+    pub viewer: Option<String>,
+    pub textures: HashMap<String, TextureHandle>,
+    pub fetching: HashSet<String>,
+    pub fx: HashMap<(NaiveDate, Currency), RateInfo>,
+    pub fx_asked: HashMap<(NaiveDate, Currency), Instant>,
+    fx_alert: Option<String>,
+    offline: Option<String>,
+    busy: usize,
+    next_sync: Instant,
+    last_sync: Option<chrono::DateTime<chrono::Local>>,
+    toasts: Vec<(String, bool, Instant)>,
+    search: String,
+    filter: Option<Status>,
+    picked: BTreeSet<String>,
+    export_status: Status,
+    export_evidence: bool,
+    rate_date: NaiveDate,
+    rate_ccy: Currency,
+    rate_text: String,
+    rate_note: String,
+    pub server: String,
+    token: String,
+    login: Option<Arc<AtomicBool>>,
+    pub confirm_logout: bool,
+    /// 等待二次确认的“标记为已报销”。
+    confirm_paid: Option<Vec<String>>,
+    paid_checked: bool,
+    pub budget: Option<Budget>,
+    /// 正在编辑的预算：金额与起始日。
+    pub budget_edit: Option<(String, NaiveDate)>,
+    pub ai_help: bool,
+    pub prefs: Prefs,
+    pub new_open: bool,
+    /// 新手引导当前的步骤。
+    pub tour: Option<usize>,
+    pub logo: Option<TextureHandle>,
+    emblem: Option<TextureHandle>,
+}
+
+/// CLI 与本程序装在同一目录。
+fn ai_prompt() -> Option<String> {
+    let cli = std::env::current_exe().ok()?.with_file_name(format!("eduhk-finance-cli{}", std::env::consts::EXE_SUFFIX));
+    cli.is_file().then(|| t!("请帮我填写 EdUHK Robotics 报销。先运行 \"{}\" guide 并完整阅读说明，严格按说明操作。\n\n特别注意：商品 title 必须写商品页上的完整标题，逐字照抄，一个字都不能改、不能删、不能概括或翻译。看不全标题就来问我，不要自己补。\n\n填好后先把全部内容列给我核对，我同意后再提交。", cli.display()))
+}
+
+pub fn today() -> NaiveDate { chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap()).date_naive() }
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext, store: Store) -> Self {
+        install(&cc.egui_ctx);
+        let me = store.token().and(store.get("me")).and_then(|m| serde_json::from_str(&m).ok());
+        let server = store.get("server").unwrap_or_else(|| option_env!("FINANCE_SERVER_URL").unwrap_or("").into());
+        let budget = store.get("budget").and_then(|b| serde_json::from_str(&b).ok()).flatten();
+        let mut prefs: Prefs = store.get("prefs").and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default();
+        // 升级上来的已登录用户不用再看欢迎页。
+        prefs.welcomed |= me.is_some();
+        prefs.apply(&cc.egui_ctx);
+        let store = Arc::new(Mutex::new(store));
+        let (tx, rx) = channel();
+        let (msg_tx, msgs) = channel();
+        let w = Worker { store: store.clone(), tx: msg_tx.clone(), ctx: cc.egui_ctx.clone() };
+        std::thread::spawn(move || w.run(rx));
+        let mut a = App {
+            store, tx, msgs, msg_tx, me, list: vec![], pending: vec![], page: Page::Mine, back: Page::Mine, edit: None, note: String::new(), bom: None,
+            confirm_delete: false, viewer: None, textures: HashMap::new(), fetching: HashSet::new(), fx: HashMap::new(), fx_asked: HashMap::new(),
+            fx_alert: None, offline: None, busy: 0, next_sync: Instant::now(), last_sync: None, toasts: vec![], search: String::new(), filter: None,
+            picked: BTreeSet::new(), export_status: Status::Approved, export_evidence: true, rate_date: today(), rate_ccy: Currency::Cny,
+            rate_text: String::new(), rate_note: String::new(), server, token: String::new(), login: None, confirm_logout: false, confirm_paid: None, paid_checked: false, budget, budget_edit: None, ai_help: false, prefs, new_open: false, tour: None,
+            logo: texture(&cc.egui_ctx, "logo", include_bytes!("../assets/team-logo-medium.png"), 600),
+            emblem: texture(&cc.egui_ctx, "emblem", include_bytes!("../assets/team-emblem.png"), 256),
+        };
+        a.reload();
+        a
+    }
+
+    pub fn send(&mut self, c: Cmd) {
+        self.busy += 1;
+        let _ = self.tx.send(c);
+    }
+    pub fn toast(&mut self, text: impl Into<String>, error: bool) {
+        let text = text.into();
+        self.toasts.retain(|t| t.0 != text);
+        self.toasts.push((text, error, Instant::now()));
+    }
+    pub fn ask_paid(&mut self, ids: Vec<String>) { self.confirm_paid = Some(ids); self.paid_checked = false; }
+    pub fn is_finance(&self) -> bool { self.me.as_ref().is_some_and(|m| m.is_finance) }
+    pub fn my_id(&self) -> i64 { self.me.as_ref().map(|m| m.id).unwrap_or(-1) }
+    pub fn soon(&mut self) { self.next_sync = Instant::now() + Duration::from_secs(2); }
+
+    pub fn reload(&mut self) {
+        let s = self.store.lock().unwrap();
+        match s.payments() {
+            Ok(mut l) => { l.sort_by(|a, b| (b.0.seq.unwrap_or(i64::MAX), &b.0.updated_at).cmp(&(a.0.seq.unwrap_or(i64::MAX), &a.0.updated_at))); self.list = l; }
+            Err(e) => { let m = t!("本地缓存读取失败：{e}"); drop(s); return self.toast(m, true); }
+        }
+        self.pending = s.pending().unwrap_or_default().into_iter().map(|p| (p.id, p.payment, p.kind)).collect();
+        // 打开中的编辑内容以用户输入为准，只刷新服务器字段。
+        if let Some(e) = &mut self.edit {
+            match self.list.iter().find(|x| x.0.id == e.id) {
+                Some((p, dirty)) => {
+                    let mut n = p.clone();
+                    // 上传后内容相同则保留输入框原文，避免正在输入的空格消失；别的设备改过则显示新内容。
+                    if *dirty || p.same_content(e) { n.copy_editable_from(e); }
+                    *e = n;
+                }
+                None => { self.edit = None; self.page = self.back.clone(); }
+            }
+        }
+    }
+
+    pub fn save_edit(&mut self) {
+        let Some(e) = &self.edit else { return };
+        let r = self.store.lock().unwrap().save_local(e);
+        match r { Ok(()) => { self.reload(); self.soon(); } Err(e) => self.toast(t!("保存失败：{e}"), true) }
+    }
+
+    pub fn open_payment(&mut self, id: &str) {
+        let Some((p, _)) = self.list.iter().find(|x| x.0.id == id) else { return };
+        self.edit = Some(p.clone());
+        self.note.clear();
+        self.confirm_delete = false;
+        self.back = if matches!(self.page, Page::Detail(_)) { Page::Mine } else { self.page.clone() };
+        self.page = Page::Detail(id.into());
+    }
+
+    pub fn create(&mut self, kind: Kind) {
+        let mut p = Payment::new(uuid::Uuid::new_v4().to_string(), kind, today());
+        let me = self.me.as_ref().unwrap();
+        (p.owner_id, p.owner_name, p.owner_abbr) = (me.id, me.name.clone(), me.abbr.clone());
+        if let Some((last, _)) = self.list.iter().find(|x| x.0.owner_id == me.id && x.0.seq.is_some()) {
+            (p.platform, p.pay_method, p.card_no, p.currency) = (last.platform, last.pay_method, last.card_no.clone(), last.currency);
+            p.platform_other = last.platform_other.clone();
+        }
+        let id = p.id.clone();
+        self.edit = Some(p);
+        self.save_edit();
+        self.page = Page::Mine;
+        self.open_payment(&id);
+    }
+
+    /// 当前应使用的汇率：已锁定的优先，否则向服务器查询当日汇率估算。
+    pub fn rate_for(&mut self, p: &Payment) -> Option<RateInfo> {
+        if let Some(r) = p.rate {
+            return Some(RateInfo { date: p.txn_date, currency: p.currency, rate: Some(r), source: p.rate_source, note: p.rate_note.clone() });
+        }
+        if p.currency == Currency::Hkd {
+            return Some(RateInfo { date: p.txn_date, currency: p.currency, rate: Some(Decimal::ONE), source: RateSource::Hkd, note: t!("港币无需折算").into() });
+        }
+        let k = (p.txn_date, p.currency);
+        if self.fx_asked.get(&k).is_none_or(|t| t.elapsed() > Duration::from_secs(300)) && p.txn_date <= today() {
+            self.fx_asked.insert(k, Instant::now());
+            self.send(Cmd::Fx(k.0, k.1));
+        }
+        self.fx.get(&k).cloned()
+    }
+
+    fn pump(&mut self, ctx: &Context) {
+        while let Ok(m) = self.msgs.try_recv() {
+            match m {
+                Msg::LoggedIn(s) => {
+                    self.login = None;
+                    let r = self.store.lock().unwrap().sign_in(&self.server, &s.user, &s.token);
+                    if let Err(e) = r { self.toast(t!("无法保存登录状态：{e}"), true); }
+                    self.me = Some(s.user);
+                    self.budget = None;
+                    self.token.clear();
+                    self.page = Page::Mine;
+                    self.next_sync = Instant::now();
+                    self.reload();
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                Msg::Synced { me, fx_alert, today_rate, budget } => {
+                    self.budget = budget;
+                    self.me = Some(me);
+                    if !self.prefs.toured && self.tour.is_none() { self.start_tour(); }
+                    self.fx_alert = fx_alert;
+                    self.fx.insert((today_rate.date, today_rate.currency), today_rate);
+                    self.offline = None;
+                    self.last_sync = Some(chrono::Local::now());
+                }
+                Msg::Offline(e) => self.offline = Some(e),
+                Msg::Changed => self.reload(),
+                Msg::Evidence(id) => { self.fetching.remove(&id); }
+                Msg::Fx(r) => { self.fx.insert((r.date, r.currency), r); }
+                Msg::Info(s) => self.toast(s, false),
+                Msg::Error(s) => { self.login = None; self.toast(s, true); }
+                Msg::SessionEnded(refused) => {
+                    self.me = None;
+                    self.edit = None;
+                    self.page = Page::Mine;
+                    self.list.clear();
+                    self.textures.clear();
+                    self.budget = None;
+                    if refused { self.toast(t!("登录已失效，请重新登录。还没上传的内容保留在本机，登录后会继续上传。"), true); } else { self.toast(t!("已退出登录"), false); }
+                }
+                Msg::Done => self.busy = self.busy.saturating_sub(1),
+            }
+        }
+        if self.me.is_some() && self.busy == 0 && Instant::now() >= self.next_sync {
+            self.next_sync = Instant::now() + Duration::from_secs(30);
+            self.send(Cmd::Sync);
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn login_screen(&mut self, ctx: &Context) {
+        CentralPanel::default().frame(Frame::new().fill(pal().bg)).show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.5 - 250.0).max(20.0));
+                ui.set_max_width(430.0);
+                Frame::new().fill(pal().card).stroke(Stroke::new(1.0_f32, pal().line)).corner_radius(20).inner_margin(34)
+                    .shadow(Shadow { offset: [0, 12], blur: 40, spread: 0, color: Color32::from_black_alpha(18) }).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.team_logo(ui);
+                    ui.add_space(18.0);
+                    ui.label(strong(t!("财务系统"), 24.0));
+                    ui.label(muted(t!("报销与采购申请")));
+                    ui.add_space(18.0);
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.label(muted(t!("服务器地址")));
+                        ui.add(TextEdit::singleline(&mut self.server).hint_text("https://finance.example.com").desired_width(f32::INFINITY).margin(vec2(10.0, 8.0)));
+                        let s = self.server.trim();
+                        if s.starts_with("http://") && !s.starts_with("http://127.0.0.1") && !s.starts_with("http://localhost") {
+                            ui.label(RichText::new(t!("http 连接未加密，同一网络内的人可能看到内容，建议使用 https")).size(12.5).color(pal().amber));
+                        }
+                    });
+                    ui.add_space(8.0);
+                    if let Some(c) = &self.login {
+                        ui.horizontal(|ui| { ui.spinner(); ui.label(t!("请在浏览器中完成登录…")); });
+                        if ui.button(t!("取消")).clicked() { c.store(true, Ordering::Relaxed); }
+                    } else if primary(ui, t!("    使用 Google 账号登录    ")).clicked() {
+                        self.server = self.server.trim().trim_end_matches('/').to_string();
+                        if !is_url(&self.server) && !self.server.starts_with("http://localhost") { self.toast(t!("请填写服务器地址，以 https:// 开头"), true); }
+                        else {
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            self.login = Some(cancel.clone());
+                            let (server, tx, ctx) = (self.server.clone(), self.msg_tx.clone(), ctx.clone());
+                            std::thread::spawn(move || {
+                                let _ = tx.send(match net::google_login(&server, &cancel) { Ok(s) => Msg::LoggedIn(s), Err(e) => Msg::Error(format!("{e:#}")) });
+                                ctx.request_repaint();
+                            });
+                        }
+                    }
+                    ui.add_space(10.0);
+                    CollapsingHeader::new(muted(t!("语言与外观"))).id_salt("look").show(ui, |ui| self.appearance(ui));
+                    CollapsingHeader::new(muted(t!("使用管理员提供的应急口令"))).id_salt("token").show(ui, |ui| {
+                        ui.add(TextEdit::singleline(&mut self.token).password(true).hint_text(t!("口令")).desired_width(f32::INFINITY));
+                        if ui.button(t!("登录")).clicked() && !self.token.trim().is_empty() {
+                            self.server = self.server.trim().trim_end_matches('/').to_string();
+                            let (server, token, tx, ctx) = (self.server.clone(), self.token.trim().to_string(), self.msg_tx.clone(), ctx.clone());
+                            std::thread::spawn(move || {
+                                let _ = tx.send(match net::token_login(&server, &token) { Ok(s) => Msg::LoggedIn(s), Err(e) => Msg::Error(format!("{e:#}")) });
+                                ctx.request_repaint();
+                            });
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    fn sidebar(&mut self, ctx: &Context) {
+        SidePanel::left("side").exact_width(214.0).resizable(false).show_separator_line(false).frame(Frame::new().fill(pal().side).inner_margin(16)).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(e) = &self.emblem { ui.add(Image::new(e).fit_to_exact_size(vec2(40.0, 40.0))); }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add_space(2.0);
+                    ui.label(strong("Finance", 17.0).color(Color32::WHITE));
+                    ui.label(RichText::new("EdUHK Robotics").size(11.5).color(Color32::from_white_alpha(150)));
+                });
+            });
+            ui.add_space(18.0);
+            if ui.add_sized([182.0, 38.0], egui::Button::new(strong(t!("＋ 新建"), 14.0).color(Color32::WHITE)).fill(pal().mint_fill).stroke(Stroke::NONE)).clicked() { self.new_open = true; }
+            ui.add_space(14.0);
+            let todo = self.list.iter().filter(|(p, _)| matches!(p.status, Status::Submitted | Status::FinalReview)).count();
+            let (finance, admin) = (self.is_finance(), self.me.as_ref().is_some_and(|m| m.is_admin));
+            let mut nav = vec![(Page::Mine, t!("我的申请").to_string())];
+            if finance {
+                nav.extend([(Page::Review, if todo > 0 { t!("审核   {todo}") } else { t!("审核").into() }), (Page::Budget, t!("预算看板").into()), (Page::Export, t!("导出报账").into())]);
+            }
+            let current = if let Page::Detail(_) = self.page { self.back.clone() } else { self.page.clone() };
+            for (p, label) in nav { self.nav(ui, p, &label, &current); }
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                let dim = Color32::from_white_alpha(150);
+                let unsent = self.list.iter().filter(|x| x.1).count() + self.pending.len();
+                let warn = Color32::from_rgb(255, 196, 110);
+                let (text, c) = match (&self.offline, unsent) {
+                    (Some(_), n) => (if n > 0 { t!("离线，{n} 项待上传") } else { t!("离线，显示本地缓存").into() }, warn),
+                    (None, n) if n > 0 => (t!("{n} 项待上传"), warn),
+                    _ => (self.last_sync.map(|t| t!("已同步 {}", t.format("%H:%M"))).unwrap_or(t!("正在连接…").into()), Color32::from_rgb(120, 220, 175)),
+                };
+                if ui.add(Label::new(RichText::new(text).size(12.0).color(c)).selectable(false).sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t!("点击立即同步")).clicked() { self.next_sync = Instant::now(); }
+                if let Some(m) = &self.me {
+                    ui.label(RichText::new(&m.email).size(11.5).color(dim));
+                    ui.label(strong(format!("{}  {}", m.name, m.abbr), 14.0).color(Color32::WHITE));
+                }
+                ui.add_space(8.0);
+                self.nav(ui, Page::Settings, t!("软件设定"), &current);
+                if finance || admin { self.nav(ui, Page::Team, t!("团队设定"), &current); }
+            });
+        });
+    }
+
+    fn nav(&mut self, ui: &mut Ui, p: Page, label: &str, current: &Page) {
+        let on = p == *current;
+        let (r, hit) = ui.allocate_exact_size(vec2(182.0, 36.0), Sense::click());
+        if on || hit.hovered() { ui.painter().rect_filled(r, 8, if on { pal().side_on } else { Color32::from_white_alpha(10) }); }
+        ui.painter().text(pos2(r.left() + 18.0, r.center().y), Align2::LEFT_CENTER, label, FontId::proportional(14.0), if on { Color32::WHITE } else { Color32::from_white_alpha(185) });
+        hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+        if hit.on_hover_cursor(CursorIcon::PointingHand).clicked() { self.page = p; self.edit = None; self.filter = None; }
+    }
+
+    fn row(&mut self, ui: &mut Ui, p: &Payment, dirty: bool, owner: bool) {
+        let rate = p.rate;
+        let r = Frame::new().fill(pal().card).stroke(Stroke::new(1.0_f32, pal().line)).corner_radius(12).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(vec2((ui.available_width() - 330.0).max(200.0), 44.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.add(Label::new(strong(lang::title(p), 15.0)).truncate().selectable(false));
+                    let mut sub = format!("{}   ·   {}   ·   {}", p.code().unwrap_or_else(|| t!("未编号").into()), lang::platform(p), p.txn_date);
+                    if owner { sub = format!("{}   ·   {sub}", p.owner_name); }
+                    if p.kind == Kind::Purchase { sub += t!("   ·   采购"); }
+                    if dirty { sub += t!("   ·   待上传"); }
+                    ui.add(Label::new(muted(sub)).truncate().selectable(false));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (fg, bg) = status_colors(p.status);
+                    chip(ui, &p.status.show(), fg, bg);
+                    if p.rate_source == RateSource::Fallback { chip(ui, "Fallback", pal().amber, pal().amber_soft).on_hover_text(tr_record(&p.rate_note)); }
+                    ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let orig = format!("{} {}", p.currency.display_code(), money(p.total()));
+                        match p.total_hkd(rate) {
+                            Some(h) => { ui.add(Label::new(strong(format!("HK$ {}", money(h)), 15.0)).selectable(false)); ui.add(Label::new(muted(orig)).selectable(false)); }
+                            None => { ui.add(Label::new(strong(orig, 15.0)).selectable(false)); }
+                        }
+                    });
+                });
+            });
+        }).response.interact(Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        if r.hovered() { ui.painter().rect_stroke(r.rect, 12, Stroke::new(1.5_f32, pal().mint), StrokeKind::Inside); }
+        if r.clicked() { self.open_payment(&p.id); }
+    }
+
+    fn list_page(&mut self, ui: &mut Ui, review: bool) {
+        ui.horizontal(|ui| {
+            ui.label(strong(if review { t!("审核") } else { t!("我的申请") }, 24.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(TextEdit::singleline(&mut self.search).hint_text(t!("搜索编号、商品、姓名")).desired_width(220.0).margin(vec2(10.0, 7.0)));
+            });
+        });
+        let mine = self.my_id();
+        let scope: Vec<_> = self.list.iter().filter(|(p, _)| if review { p.status != Status::Draft } else { p.owner_id == mine }).cloned().collect();
+        let waiting = |s: Status| matches!(s, Status::Submitted | Status::FinalReview);
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(self.filter.is_none(), if review { t!("待我处理") } else { t!("全部") }).clicked() { self.filter = None; }
+            for s in Status::ALL {
+                let n = scope.iter().filter(|x| x.0.status == *s).count();
+                if n > 0 && ui.selectable_label(self.filter == Some(*s), format!("{} {n}", s.show())).clicked() { self.filter = Some(*s); }
+            }
+        });
+        ui.add_space(6.0);
+        let q = self.search.trim().to_lowercase();
+        let shown: Vec<_> = scope.into_iter().filter(|(p, _)| match self.filter { Some(s) => p.status == s, None => !review || waiting(p.status) })
+            .filter(|(p, _)| q.is_empty() || format!("{} {} {}", p.code().unwrap_or_default(), p.owner_name, p.products.iter().map(|x| x.title.as_str()).collect::<String>()).to_lowercase().contains(&q)).collect();
+        if shown.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(90.0);
+                ui.label(strong(if review { t!("没有需要处理的申请") } else { t!("这里还没有申请") }, 17.0));
+                if !review { ui.label(muted(t!("点左上角的“新建”开始。"))); }
+            });
+        }
+        ScrollArea::vertical().auto_shrink(false).show_rows(ui, 70.0, shown.len(), |ui, range| {
+            for (p, d) in &shown[range] { self.row(ui, p, *d, review); }
+        });
+    }
+
+    fn export_page(&mut self, ui: &mut Ui) {
+        ui.label(strong(t!("导出报账"), 24.0));
+        ui.horizontal(|ui| {
+            for s in [Status::Approved, Status::Paid] {
+                if ui.selectable_label(self.export_status == s, s.show()).clicked() { self.export_status = s; self.picked.clear(); }
+            }
+        });
+        let mut ps: Vec<Payment> = self.list.iter().map(|x| &x.0).filter(|p| p.status == self.export_status).cloned().collect();
+        ps.sort_by_key(|p| p.seq);
+        self.picked.retain(|id| ps.iter().any(|p| p.id == *id));
+        let chosen: Vec<&Payment> = ps.iter().filter(|p| self.picked.contains(&p.id)).collect();
+        let total: Decimal = chosen.iter().filter_map(|p| p.total_hkd(p.rate)).sum();
+        let fallback = chosen.iter().filter(|p| p.rate_source == RateSource::Fallback).count();
+        let ids: Vec<String> = chosen.iter().map(|p| p.id.clone()).collect();
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(strong(format!("HK$ {}", money(total)), 22.0));
+                    ui.label(muted(t!("已选 {} / {} 笔", ids.len(), ps.len())));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(!ids.is_empty() && self.busy == 0, |ui| {
+                        if primary(ui, t!("导出 Excel + FO 表")).clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().set_title(t!("选择导出位置")).pick_folder() { self.send(Cmd::Export { ids: ids.clone(), dir, evidence: self.export_evidence }); }
+                        }
+                        if self.export_status == Status::Approved && ui.button(t!("标记为已报销…")).clicked() { self.ask_paid(ids.clone()); }
+                    });
+                    ui.checkbox(&mut self.export_evidence, t!("附上凭证 PDF"));
+                });
+            });
+            if fallback > 0 { notice(ui, &t!("所选申请中有 {fallback} 笔使用 Fallback 汇率 1.13。可先在“团队设定”补录当日汇率；已通过的申请需退回后重新提交才会更新。"), pal().amber, pal().amber_soft); }
+        });
+        let mut all = !ps.is_empty() && ids.len() == ps.len();
+        if ui.checkbox(&mut all, t!("全选")).changed() { self.picked = if all { ps.iter().map(|p| p.id.clone()).collect() } else { BTreeSet::new() }; }
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            Grid::new("export").striped(true).num_columns(6).spacing(vec2(18.0, 10.0)).show(ui, |ui| {
+                for p in &ps {
+                    let mut on = self.picked.contains(&p.id);
+                    if ui.checkbox(&mut on, p.code().unwrap_or_default()).changed() { if on { self.picked.insert(p.id.clone()); } else { self.picked.remove(&p.id); } }
+                    ui.label(&p.owner_name);
+                    ui.add_sized([260.0, 20.0], Label::new(lang::title(p)).truncate());
+                    ui.label(format!("{} {}", p.currency.display_code(), money(p.total())));
+                    ui.label(strong(format!("HK$ {}", money(p.total_hkd(p.rate).unwrap_or_default())), 14.0));
+                    if p.rate_source == RateSource::Fallback { chip(ui, "Fallback", pal().amber, pal().amber_soft); } else { ui.label(""); }
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    fn budget_page(&mut self, ui: &mut Ui) {
+        let b = self.budget.clone();
+        ui.horizontal(|ui| {
+            ui.label(strong(t!("预算看板"), 24.0));
+            if b.is_none() { ui.with_layout(Layout::right_to_left(Align::Center), |ui| if primary(ui, t!("去设置总预算")).clicked() { self.page = Page::Team; }); }
+        });
+        let since = b.as_ref().map(|b| b.since);
+        let s = budget_summary(since, self.list.iter().map(|x| &x.0));
+        let hk = |d: Decimal| if d < Decimal::ZERO { format!("-HK$ {}", money(-d)) } else { format!("HK$ {}", money(d)) };
+        let free = b.as_ref().map(|b| b.total - s.paid - s.pending);
+        ui.columns(3, |c| {
+            let tile = |ui: &mut Ui, name: &str, value: RichText, sub: String| card(ui, |ui| { ui.label(muted(name)); ui.label(value); ui.label(muted(sub)); });
+            tile(&mut c[0], t!("总预算"), strong(b.as_ref().map_or(t!("未设置").into(), |b| hk(b.total)), 24.0), since.map_or(t!("在“团队设定”里填写").into(), |d| t!("{d} 起")));
+            let over = free.is_some_and(|f| f < Decimal::ZERO);
+            let v = strong(free.map_or("—".into(), hk), 24.0);
+            tile(&mut c[1], t!("可用预算"), if over { v.color(pal().red) } else { v }, if over { t!("已超出预算").into() } else { t!("总预算 − 已报销 − 在途").into() });
+            tile(&mut c[2], t!("在途账单"), strong(hk(s.pending), 24.0), t!("{} 笔，已提交但还没报销", s.pending_count));
+        });
+        if s.unpriced > 0 { notice(ui, &t!("有 {} 笔没有汇率，金额未计入。", s.unpriced), pal().amber, pal().amber_soft); }
+        if let Some(b) = &b {
+            card(ui, |ui| {
+                let parts = [(t!("已报销"), s.paid, pal().part_paid), (t!("在途"), s.pending, pal().part_pending), (t!("可用"), free.unwrap_or_default().max(Decimal::ZERO), pal().part_free)];
+                // 超支时以实际支出为全长，避免画出界。
+                let whole = b.total.max(s.paid + s.pending);
+                let share = |v: Decimal| (v / whole).to_string().parse::<f32>().unwrap_or(0.0);
+                let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+                let shown: Vec<_> = parts.iter().filter(|p| p.1 > Decimal::ZERO).collect();
+                let room = bar.width() - 2.0 * shown.len().saturating_sub(1) as f32;
+                // 很小的一段也至少画 3 像素，由最长的一段让出。
+                let mut w: Vec<f32> = shown.iter().map(|p| (share(p.1) * room).max(3.0)).collect();
+                let extra = w.iter().sum::<f32>() - room;
+                if let Some(m) = w.iter_mut().max_by(|a, b| a.total_cmp(b)) { *m -= extra; }
+                let mut x = bar.left();
+                for (i, ((name, v, color), w)) in shown.iter().zip(&w).enumerate() {
+                    let r = Rect::from_min_size(pos2(x, bar.top()), vec2(*w, bar.height()));
+                    let (l, e) = (if i == 0 { 4 } else { 0 }, if i + 1 == shown.len() { 4 } else { 0 });
+                    ui.painter().rect_filled(r, CornerRadius { nw: l, sw: l, ne: e, se: e }, *color);
+                    ui.interact(r.expand2(vec2(0.0, 8.0)), ui.id().with(("part", i)), Sense::hover()).on_hover_text(format!("{name}  {}  {:.1}%", hk(*v), share(*v) * 100.0));
+                    x += w + 2.0;
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    for (name, v, color) in parts {
+                        let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                        ui.painter().rect_filled(r, 3, color);
+                        ui.label(format!("{name}  {}", hk(v)));
+                        ui.label(muted(format!("{:.1}%", share(v) * 100.0)));
+                        ui.add_space(16.0);
+                    }
+                });
+            });
+        }
+        ui.label(strong(t!("在途账单"), 16.0));
+        ui.horizontal_wrapped(|ui| {
+            for (st, n, v) in s.stages.iter().filter(|x| x.1 > 0) {
+                let (fg, bg) = status_colors(*st);
+                chip(ui, &t!("{}  {n} 笔  {}", st.show(), hk(*v)), fg, bg);
+            }
+        });
+        let open: Vec<_> = self.list.iter().filter(|(p, _)| s.stages.iter().any(|x| x.0 == p.status) && since.is_none_or(|d| p.txn_date >= d)).cloned().collect();
+        if open.is_empty() { ui.label(muted(t!("目前没有在途账单。"))); }
+        ScrollArea::vertical().auto_shrink(false).show_rows(ui, 70.0, open.len(), |ui, range| {
+            for (p, d) in &open[range] { self.row(ui, p, *d, true); }
+        });
+    }
+
+    pub fn rates_cards(&mut self, ui: &mut Ui) {
+        let cny = self.fx.get(&(today(), Currency::Cny)).cloned();
+        card(ui, |ui| {
+            ui.label(muted(t!("今日人民币汇率")));
+            match cny {
+                Some(r) => { ui.label(strong(format!("1 RMB = {} HKD", r.rate.unwrap_or_default().normalize()), 22.0)); ui.label(muted(tr_record(&r.note))); }
+                None => { ui.label(t!("尚未取得")); }
+            }
+        });
+        card(ui, |ui| {
+            ui.label(strong(t!("补录某一天的汇率"), 16.0));
+            ui.label(muted(t!("系统每天自动保存汇丰牌价。对启用前或抓取失败的日期，可按汇丰记录补录；当天仍在使用 Fallback 且未通过的申请会自动更新。")));
+            ui.horizontal(|ui| {
+                ui.add(egui_extras::DatePickerButton::new(&mut self.rate_date).id_salt("rate").format("%Y-%m-%d").show_icon(false).highlight_weekends(false));
+                ComboBox::from_id_salt("rate_ccy").selected_text(self.rate_ccy.show()).show_ui(ui, |ui| {
+                    for c in Currency::ALL.iter().filter(|c| **c != Currency::Hkd) { ui.selectable_value(&mut self.rate_ccy, *c, c.show()); }
+                });
+                ui.add(TextEdit::singleline(&mut self.rate_text).hint_text(t!("兑港币，如 1.1739")).margin(vec2(9.0, 7.0)).desired_width(140.0));
+                ui.add(TextEdit::singleline(&mut self.rate_note).hint_text(t!("来源，如 汇丰网页截图")).margin(vec2(9.0, 7.0)).desired_width(220.0));
+                if primary(ui, t!("保存")).clicked() {
+                    match self.rate_text.trim().parse::<Decimal>() {
+                        Ok(rate) if rate > Decimal::ZERO && !self.rate_note.trim().is_empty() => {
+                            self.fx_asked.remove(&(self.rate_date, self.rate_ccy));
+                            self.send(Cmd::ManualRate(ManualRate { date: self.rate_date, currency: self.rate_ccy, rate, note: self.rate_note.trim().into() }));
+                            self.rate_text.clear();
+                        }
+                        _ => self.toast(t!("请填写正确的汇率和来源"), true),
+                    }
+                }
+            });
+        });
+    }
+
+    fn overlays(&mut self, ctx: &Context) {
+        self.toasts.retain(|t| t.2.elapsed() < Duration::from_secs(if t.1 { 12 } else { 5 }));
+        let mut close = None;
+        Area::new("toasts".into()).anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -20.0)).order(Order::Foreground).show(ctx, |ui| {
+            for (i, (text, err, _)) in self.toasts.iter().enumerate() {
+                let (fg, bg) = if *err { (pal().red, pal().red_soft) } else { (pal().good, pal().mint_soft) };
+                let r = Frame::new().fill(bg).stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.35))).corner_radius(10).inner_margin(Margin::symmetric(16, 11)).show(ui, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(RichText::new(text).color(fg));
+                });
+                if r.response.interact(Sense::click()).clicked() { close = Some(i); }
+            }
+        });
+        if let Some(i) = close { self.toasts.remove(i); }
+        self.new_dialog(ctx);
+        self.tour_dialog(ctx);
+        if self.ai_help {
+            let prompt = ai_prompt();
+            let r = Modal::new("ai".into()).frame(dialog()).show(ctx, |ui| {
+                ui.set_width(560.0);
+                ui.label(strong(t!("让 AI 帮我填"), 18.0));
+                match &prompt {
+                    Some(p) => {
+                        ui.label(t!("把下面这段话发给能在你电脑上运行命令的 AI（如 Claude Code、Codex、Cursor），再附上订单链接和截图的位置。"));
+                        notice(ui, p, pal().ink, pal().bg);
+                        ui.label(muted(t!("AI 以你的身份填写草稿。提交前请逐字核对商品标题和金额；AI 无法审核。")));
+                        ui.horizontal(|ui| {
+                            if primary(ui, t!("复制")).clicked() { ctx.copy_text(p.clone()); self.toasts.push((t!("已复制，发给你的 AI 即可").into(), false, Instant::now())); self.ai_help = false; }
+                            if ui.button(t!("关闭")).clicked() { self.ai_help = false; }
+                        });
+                    }
+                    None => {
+                        notice(ui, t!("没有找到 eduhk-finance-cli。Windows 请把它和本程序放在同一个文件夹，其他系统请重新安装最新版。"), pal().amber, pal().amber_soft);
+                        if ui.button(t!("关闭")).clicked() { self.ai_help = false; }
+                    }
+                }
+            });
+            if r.should_close() { self.ai_help = false; }
+        }
+        if let Some(ids) = self.confirm_paid.clone() {
+            // 以最新数据为准：期间被退回的申请不再计入。
+            let ps: Vec<&Payment> = self.list.iter().map(|x| &x.0).filter(|p| ids.contains(&p.id) && p.status == Status::Approved).collect();
+            let total: Decimal = ps.iter().filter_map(|p| p.total_hkd(p.rate)).sum();
+            let (mut ok, mut cancel) = (false, ps.is_empty());
+            let r = Modal::new("paid".into()).frame(dialog()).show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(strong(t!("将 {} 笔标记为已报销？", ps.len()), 18.0));
+                ui.label(strong(format!("HK$ {}", money(total)), 24.0));
+                ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    for p in &ps {
+                        ui.horizontal(|ui| {
+                            ui.label(p.code().unwrap_or_default());
+                            ui.label(muted(&p.owner_name));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(format!("HK$ {}", money(p.total_hkd(p.rate).unwrap_or_default()))));
+                        });
+                    }
+                });
+                notice(ui, t!("标记后不能撤销。"), pal().amber, pal().amber_soft);
+                ui.checkbox(&mut self.paid_checked, t!("我已核对，以上款项确实已经报销"));
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(self.paid_checked, |ui| ok = primary(ui, t!("确认已报销")).clicked());
+                    cancel |= ui.button(t!("取消")).clicked();
+                });
+            });
+            let ids: Vec<String> = ps.iter().map(|p| p.id.clone()).collect();
+            if ok { self.send(Cmd::MarkPaid(ids)); }
+            if ok || cancel || r.should_close() { self.confirm_paid = None; }
+        }
+        if let Some((mut text, mut since)) = self.budget_edit.clone() {
+            let (mut save, mut cancel) = (false, false);
+            Modal::new("budget".into()).frame(dialog()).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(strong(t!("设置总预算"), 18.0));
+                ui.label(muted(t!("总预算（港币）")));
+                ui.add(TextEdit::singleline(&mut text).hint_text(t!("如 50000")).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0)));
+                ui.label(muted(t!("起始日期：只计算这一天及之后的付款")));
+                ui.add(egui_extras::DatePickerButton::new(&mut since).id_salt("budget").format("%Y-%m-%d").show_icon(false).highlight_weekends(false));
+                ui.horizontal(|ui| { save = primary(ui, t!("保存")).clicked(); cancel = ui.button(t!("取消")).clicked(); });
+            });
+            let amount = text.trim().replace(',', "").parse::<Decimal>().ok().filter(|d| *d > Decimal::ZERO);
+            self.budget_edit = Some((text, since));
+            match amount {
+                Some(total) if save => { self.send(Cmd::SetBudget(Budget { total, since, updated_by: String::new(), updated_at: String::new() })); self.budget_edit = None; }
+                None if save => self.toast(t!("请填写正确的预算金额"), true),
+                _ => {}
+            }
+            // 日期选择器是独立弹层，点它会被当成点在对话框外，所以只响应按钮和 Esc。
+            if cancel || ctx.input(|i| i.key_pressed(Key::Escape)) { self.budget_edit = None; }
+        }
+        if self.confirm_logout {
+            let unsent = self.list.iter().filter(|x| x.1).count() + self.pending.len();
+            Modal::new("logout".into()).frame(dialog()).show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.label(strong(t!("退出登录？"), 18.0));
+                ui.label(t!("本机缓存会被清除，服务器上的数据不受影响。"));
+                if unsent > 0 { notice(ui, &t!("还有 {unsent} 项没有上传，退出后会永久丢失。"), pal().red, pal().red_soft); }
+                ui.horizontal(|ui| {
+                    if danger(ui, t!("退出登录")).clicked() { self.confirm_logout = false; self.send(Cmd::Logout); }
+                    if ui.button(t!("取消")).clicked() { self.confirm_logout = false; }
+                });
+            });
+        }
+        if let Some(id) = self.viewer.clone() {
+            let key = format!("full:{id}");
+            if !self.textures.contains_key(&key) {
+                let b = self.store.lock().unwrap().blob(&id);
+                if let Some(t) = b.and_then(|b| texture(ctx, &key, &b, 4096)) { self.textures.insert(key.clone(), t); }
+            }
+            let r = Modal::new("viewer".into()).frame(dialog()).show(ctx, |ui| {
+                let max = ctx.screen_rect().size() - vec2(90.0, 130.0);
+                if let Some(t) = self.textures.get(&key) {
+                    let (w, h) = (t.size_vec2().x, t.size_vec2().y);
+                    // 长截图按宽度显示并可滚动。
+                    let width = (w * (max.y / h).min(1.0)).max(w.min(560.0)).min(max.x);
+                    ScrollArea::vertical().max_height(max.y).show(ui, |ui| ui.add(Image::new(t).fit_to_exact_size(vec2(width, h * width / w))));
+                } else { ui.spinner(); }
+                ui.button(t!("关闭")).clicked()
+            });
+            if r.inner || r.should_close() { self.viewer = None; self.textures.remove(&key); }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        follow(ctx);
+        self.pump(ctx);
+        if self.me.is_none() {
+            if !self.prefs.welcomed { return self.welcome(ctx); }
+            self.login_screen(ctx);
+            return self.overlays(ctx);
+        }
+        self.sidebar(ctx);
+        if let Some(a) = self.fx_alert.clone() {
+            TopBottomPanel::top("fx").show_separator_line(false).frame(Frame::new().fill(pal().amber_soft).inner_margin(Margin::symmetric(26, 10))).show(ctx, |ui| {
+                ui.label(RichText::new(t!("注意：{}", tr(&a))).font(FontId::new(13.5, bold())).color(pal().amber));
+            });
+        }
+        CentralPanel::default().frame(Frame::new().fill(pal().bg).inner_margin(26)).show(ctx, |ui| match self.page.clone() {
+            Page::Mine => self.list_page(ui, false),
+            Page::Review => self.list_page(ui, true),
+            Page::Budget => self.budget_page(ui),
+            Page::Export => self.export_page(ui),
+            Page::Team => self.team_page(ui),
+            Page::Settings => self.settings_page(ui),
+            Page::Detail(_) => self.detail(ui),
+        });
+        self.overlays(ctx);
+    }
+}
