@@ -1,0 +1,7 @@
+#!/bin/sh
+# 拦下可能含真实数据的文件。完整检查请运行 tools/check.sh。
+BAD=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=AM | grep -E '^(data|backups|dist|target)/|(^|/)evidence/|(^|/)\.env$|\.(db|db-wal|db-shm|partial|log)$|finance-export-.*\.zip$' || true)
+[ -z "$BAD" ] && exit 0
+echo "以下文件可能含有真实数据，不能提交：" >&2
+echo "$BAD" >&2
+exit 1

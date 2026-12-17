@@ -584,6 +584,15 @@ pub struct SyncResponse {
     /// 仅发给财务成员；尚未设置时为空。
     #[serde(default)]
     pub budget: Option<Budget>,
+    /// 能正常使用的最低客户端版本；更旧的客户端会提示更新。
+    #[serde(default)]
+    pub min_client: String,
+}
+
+/// 比较 "0.2.0" 这样的版本号；无法识别时视为不旧，避免误报。
+pub fn older_than(have: &str, need: &str) -> bool {
+    let parse = |s: &str| s.split('.').map(|x| x.parse::<u64>().ok()).collect::<Option<Vec<_>>>();
+    matches!((parse(have), parse(need)), (Some(a), Some(b)) if a < b)
 }
 
 /// 团队预算（港币）。只计入交易日期不早于 `since` 的付款，换年度时改起始日即可。

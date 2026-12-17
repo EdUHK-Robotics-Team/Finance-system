@@ -1,34 +1,82 @@
+# 只在推送版本号标签时运行，例如 v0.2.0；带后缀的 v0.3.0-rc.1 发布为预发布版本。
+# 平时的检查在本地进行：tools/check.sh，以及推送 main 时的 pre-push 钩子。
 name: release
 on:
-  push: { tags: ["v*"] }
-  # 手动运行只生成安装包，不建 Release
-  workflow_dispatch:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
 permissions: { contents: read }
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 env:
   CARGO_TERM_COLOR: always
+  FINANCE_NO_KEYCHAIN: "1"
   # 在仓库 Settings → Variables 设置后，客户端会预填服务器地址
   FINANCE_SERVER_URL: ${{ vars.FINANCE_SERVER_URL }}
 
 jobs:
+  # ---------- 检查：任何一项失败都不会生成安装包 ----------
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - name: 标签必须与 Cargo.toml 的版本一致
-        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           if [ "$GITHUB_REF_NAME" != "v$VER" ]; then
-            echo "标签 $GITHUB_REF_NAME 与版本 $VER 不一致" >&2
+            echo "标签 $GITHUB_REF_NAME 与 Cargo.toml 的版本 $VER 不一致" >&2
             exit 1
           fi
+      # 按 rust-toolchain.toml 安装
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
       - run: tools/check.sh
 
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-audit --version 0.23.0 --locked
+      # 有漏洞时失败；“不再维护”只提示
+      - run: cargo audit
+
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -f deploy/Dockerfile -t eduhk-finance-server .
+      - name: 启动并检查健康状态
+        run: |
+          docker run -d --name finance eduhk-finance-server
+          for _ in $(seq 20); do
+            if docker exec finance finance-server healthcheck; then exit 0; fi
+            sleep 1
+          done
+          docker logs finance
+          exit 1
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-latest, windows-latest] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p finance-core -p finance-client -p finance-cli -p finance-i18n -p finance-secret
+
+  # ---------- 安装包 ----------
   debian:
-    needs: check
+    needs: [check, audit, docker, desktop]
     strategy:
       matrix: { os: [ubuntu-24.04, ubuntu-24.04-arm] }
     runs-on: ${{ matrix.os }}
@@ -43,7 +91,7 @@ jobs:
         with: { name: "deb-${{ matrix.os }}", path: dist/*.deb, if-no-files-found: error }
 
   macos:
-    needs: check
+    needs: [check, audit, docker, desktop]
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -53,7 +101,7 @@ jobs:
         with: { name: macos, path: dist/*.dmg, if-no-files-found: error }
 
   windows:
-    needs: check
+    needs: [check, audit, docker, desktop]
     runs-on: windows-latest
     timeout-minutes: 60
     env: { RUSTFLAGS: "-C target-feature=+crt-static" }
@@ -71,8 +119,8 @@ jobs:
       - uses: actions/upload-artifact@v7
         with: { name: windows, path: dist/*.zip, if-no-files-found: error }
 
+  # ---------- 草稿 Release：人工检查后再点发布 ----------
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
     needs: [debian, macos, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -83,8 +131,10 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with: { path: files, merge-multiple: true }
-      - name: 建立草稿 Release，人工检查后再发布
+      - name: 建立草稿 Release
         run: |
           cd files
           sha256sum -- * > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes --title "$GITHUB_REF_NAME" -- *
+          PRE=""
+          case "$GITHUB_REF_NAME" in *-*) PRE="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" --draft $PRE --verify-tag --generate-notes --title "$GITHUB_REF_NAME" -- *

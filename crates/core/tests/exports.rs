@@ -45,3 +45,19 @@ fn docx_and_xlsx() {
     p[0].rate = None;
     assert!(fo_docx::export(&p).is_err());
 }
+
+/// 0.1.0 写出的申请（服务器回应和本机缓存都是这个格式）必须能被当前版本读取。
+/// 新增字段一律带 #[serde(default)]，这个测试才会通过。
+#[test]
+fn reads_payments_written_by_0_1_0() {
+    let p: finance_core::Payment = serde_json::from_str(include_str!("fixtures/payment-0.1.0.json")).unwrap();
+    assert_eq!(p.products.len(), 2);
+    assert_eq!(p.products[1].title, "第二件商品 【包邮】 全角符号～");
+}
+
+#[test]
+fn version_comparison() {
+    use finance_core::older_than;
+    assert!(older_than("0.1.0", "0.2.0") && older_than("0.9.9", "0.10.0") && older_than("1.2", "1.2.1"));
+    assert!(!older_than("0.2.0", "0.2.0") && !older_than("1.0.0", "0.9.0") && !older_than("0.1.0", "") && !older_than("dev", "0.2.0"));
+}

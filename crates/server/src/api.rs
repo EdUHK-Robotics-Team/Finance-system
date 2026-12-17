@@ -18,6 +18,9 @@ use std::sync::Arc;
 
 pub type Shared = Arc<App>;
 
+/// 接口有不兼容的改动时调高（例如 0.2.0 起财务操作必须带 seen）。见 docs/分支管理.md。
+pub const MIN_CLIENT: &str = "0.2.0";
+
 /// 给用户看的错误带状态码；其余一律记录日志并返回 500。
 #[derive(Debug)]
 pub struct Fail(pub StatusCode, pub String);
@@ -109,7 +112,7 @@ async fn sync(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Since>) -> 
         let mut st = tx.prepare("SELECT id FROM deleted WHERE rev>?1 AND (owner_id=?2 OR ?3)")?;
         for id in st.query_map(params![q.since, me.id, me.is_finance], |r| r.get::<_, String>(0))? { deleted.push(id?); }
         let budget = if me.is_finance { db::budget(&tx)? } else { None };
-        Ok(Json(SyncResponse { rev: db::meta(&tx, "rev")?.parse()?, epoch: db::meta(&tx, "epoch")?, me, payments, deleted, fx_alert, today_rate, budget }))
+        Ok(Json(SyncResponse { rev: db::meta(&tx, "rev")?.parse()?, epoch: db::meta(&tx, "epoch")?, me, payments, deleted, fx_alert, today_rate, budget, min_client: MIN_CLIENT.into() }))
     }).await
 }
 

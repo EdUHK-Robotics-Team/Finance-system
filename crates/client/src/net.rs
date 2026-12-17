@@ -33,7 +33,7 @@ pub enum Cmd {
 
 pub enum Msg {
     LoggedIn(Session),
-    Synced { me: User, fx_alert: Option<String>, today_rate: RateInfo, budget: Option<Budget> },
+    Synced { me: User, fx_alert: Option<String>, today_rate: RateInfo, budget: Option<Budget>, min_client: String },
     /// 本人刚完成的操作带来的新内容，不需要重新核对。
     Acted(String, String),
     Offline(String),
@@ -322,7 +322,7 @@ impl Worker {
             s.set("budget", &serde_json::to_string(&r.budget)?)?;
         }
         self.say(Msg::Changed);
-        self.say(Msg::Synced { me: r.me, fx_alert: r.fx_alert, today_rate: r.today_rate, budget: r.budget });
+        self.say(Msg::Synced { me: r.me, fx_alert: r.fx_alert, today_rate: r.today_rate, budget: r.budget, min_client: r.min_client });
         busy.map_or(Ok(()), Err)
     }
 }
@@ -427,7 +427,7 @@ mod tests {
                     }
                 } else {
                     let rate = RateInfo { date: "2026-12-18".parse().unwrap(), currency: Currency::Cny, rate: None, source: RateSource::Pending, note: String::new() };
-                    (200, serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me: user.clone(), payments: db.iter().cloned().collect(), deleted: vec![], fx_alert: None, today_rate: rate, budget: None }).unwrap())
+                    (200, serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me: user.clone(), payments: db.iter().cloned().collect(), deleted: vec![], fx_alert: None, today_rate: rate, budget: None, min_client: String::new() }).unwrap())
                 };
                 let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
             }

@@ -16,7 +16,7 @@
 - [部署、Google 登录与管理](docs/部署与管理.md)
 - [业务规则](docs/业务规则.md)
 - [架构设计](docs/架构设计.md) · [界面设计](docs/界面设计.md) · [设计决策](docs/设计决策.md)
-- [开发指南](docs/开发指南.md)：提交、常见改动、发布；开发约定见 [AGENTS.md](AGENTS.md)
+- [开发指南](docs/开发指南.md) · [分支管理与版本发布](docs/分支管理.md)；开发约定见 [AGENTS.md](AGENTS.md)
 
 ## 开发
 
@@ -34,7 +34,7 @@ cargo run -p finance-client
 
 - Debian：`cargo build --release -p finance-client -p finance-cli && packaging/build-deb.sh`
 - macOS 通用版（Apple Silicon + Intel）：`packaging/build-macos.sh`，需要 Rust 和 Xcode Command Line Tools（`xcode-select --install`）。DMG 打开后是带队徽和拖拽指引的安装窗口，背景图与布局在 `packaging/macos/`
-- 全部平台：推送 `v*` 标签后由 GitHub 的 `release` 工作流生成，也可以在 Actions 页面手动运行。编译时设置 `FINANCE_SERVER_URL` 可预填服务器地址。
+- 全部平台：推送 `v0.2.0` 这样的版本号标签后，由 GitHub 的 `release` 工作流检查并生成草稿 Release。编译时设置 `FINANCE_SERVER_URL` 可预填服务器地址。
 
 安装包没有购买代码签名证书。首次打开时，macOS 需要在“系统设置 → 隐私与安全性”中允许，Windows 需要在 SmartScreen 中选择“仍要运行”。
 

@@ -46,7 +46,6 @@ CREATE TABLE fx_rates(
   fetched_at TEXT NOT NULL, PRIMARY KEY(date, currency)) WITHOUT ROWID;
 CREATE TABLE audit(id INTEGER PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL, text TEXT NOT NULL);
 INSERT INTO meta VALUES('rev','0'),('seq','0');
-PRAGMA user_version=1;
 ";
 
 pub fn now() -> DateTime<FixedOffset> {
@@ -55,20 +54,78 @@ pub fn now() -> DateTime<FixedOffset> {
 pub fn now_str() -> String { now().format("%Y-%m-%d %H:%M:%S").to_string() }
 pub fn today() -> NaiveDate { now().date_naive() }
 
-pub fn open(path: &Path) -> Result<Connection> {
-    let mut c = Connection::open(path).with_context(|| format!("无法打开数据库 {}", path.display()))?;
+/// 一次升级：在事务里把数据库从版本 n 改到 n+1，可以搬移数据。
+pub type Step = fn(&Connection) -> Result<()>;
+
+/// 第 i 项把版本 i+1 升到 i+2。
+///
+/// 规则（详见 docs/开发指南.md）：
+/// - 只能在末尾追加；已发布的项和上面的 SCHEMA 永远不改，测试会核对。
+/// - 只增不删：加表、加列（带默认值），不删列、不改列的含义。旧数据必须原样保留。
+pub const MIGRATIONS: &[Step] = &[];
+
+/// 当前程序使用的数据库版本。
+pub const VERSION: i64 = 1 + MIGRATIONS.len() as i64;
+
+fn connect(path: &Path) -> Result<Connection> {
+    let c = Connection::open(path).with_context(|| format!("无法打开数据库 {}", path.display()))?;
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=10000;")?;
-    let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    match v {
-        0 => {
-            let tx = c.transaction()?;
+    Ok(c)
+}
+
+pub fn version(c: &Connection) -> Result<i64> { Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?) }
+
+/// 打开已是当前版本的数据库。需要升级时报错，升级只在启动时由 `open_and_upgrade` 进行。
+pub fn open(path: &Path) -> Result<Connection> {
+    let c = connect(path)?;
+    match version(&c)? {
+        v if v == VERSION => Ok(c),
+        v if v > VERSION => anyhow::bail!("数据库版本 {v} 比当前程序（{VERSION}）新。请安装新版服务端，不要用旧版打开"),
+        v => anyhow::bail!("数据库版本 {v} 需要先升级到 {VERSION}，请重新启动服务端"),
+    }
+}
+
+/// 启动时调用：新建或升级到当前版本。升级前先在备份目录留一份完整副本。
+pub fn open_and_upgrade(path: &Path, backup_dir: &Path) -> Result<Connection> {
+    upgrade(connect(path)?, backup_dir, MIGRATIONS)
+}
+
+pub fn upgrade(mut c: Connection, backup_dir: &Path, steps: &[Step]) -> Result<Connection> {
+    let target = 1 + steps.len() as i64;
+    let from = version(&c)?;
+    anyhow::ensure!(from <= target, "数据库版本 {from} 比当前程序（{target}）新。请安装新版服务端，不要用旧版打开，否则会丢失数据");
+    if from == target { return Ok(c); }
+    let saved = if from > 0 {
+        std::fs::create_dir_all(backup_dir)?;
+        let to = backup_dir.join(format!("before-upgrade-v{from}-{}.db", now().format("%Y%m%d-%H%M%S")));
+        c.execute("VACUUM INTO ?1", [to.to_str().context("备份路径不是 UTF-8")?])?;
+        let ok: String = Connection::open(&to)?.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        anyhow::ensure!(ok == "ok", "升级前的备份校验失败，没有升级：{ok}");
+        Some(to)
+    } else { None };
+    // 重建表时外键要暂时关闭；只能在事务外设置。
+    c.execute_batch("PRAGMA foreign_keys=OFF;")?;
+    let r = (|| -> Result<()> {
+        let tx = c.transaction()?;
+        if from == 0 {
             tx.execute_batch(SCHEMA)?;
             tx.execute("INSERT INTO meta VALUES('epoch', ?1)", [uuid::Uuid::new_v4().to_string()])?;
-            tx.commit()?;
         }
-        1 => {}
-        _ => anyhow::bail!("数据库版本 {v} 比当前程序新，请升级服务端"),
+        for (i, step) in steps.iter().enumerate().skip((from.max(1) - 1) as usize) {
+            step(&tx).with_context(|| format!("升级到版本 {} 失败", i + 2))?;
+        }
+        let broken: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+        anyhow::ensure!(broken == 0, "升级后有 {broken} 条记录的关联失效");
+        tx.pragma_update(None, "user_version", target)?;
+        tx.commit()?;
+        Ok(())
+    })();
+    c.execute_batch("PRAGMA foreign_keys=ON;")?;
+    if let Err(e) = r {
+        let hint = saved.map(|p| format!("数据库保持原样，升级前的副本在 {}。", p.display())).unwrap_or_default();
+        return Err(e.context(format!("数据库升级失败，已全部撤销。{hint}")));
     }
+    if let Some(p) = saved { println!("数据库已从版本 {from} 升级到 {target}，升级前的副本在 {}", p.display()); }
     Ok(c)
 }
 
@@ -185,4 +242,84 @@ pub fn save(c: &Connection, p: &Payment) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn dir() -> std::path::PathBuf { std::env::temp_dir().join(format!("finance-up-{}", uuid::Uuid::new_v4())) }
+    fn v1(d: &Path) -> Connection {
+        std::fs::create_dir_all(d).unwrap();
+        let c = Connection::open(d.join("finance.db")).unwrap();
+        // 导出的表按名称排序，先关外键再载入
+        c.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        c.execute_batch(include_str!("../tests/fixtures/v1.sql")).unwrap();
+        c.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        c
+    }
+    fn count(c: &Connection, t: &str) -> i64 { c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0)).unwrap() }
+
+    /// 已发布的建表语句改了，旧数据库就和新建的不一致。要改结构请新增迁移。
+    #[test]
+    fn released_schema_never_changes() {
+        assert_eq!(crate::auth::hex(&Sha256::digest(SCHEMA)), "98d6f7ff0f9676fe0ae9dc39408f9db5373413afddfed782705386b7c959f82e", "版本 1 的建表语句已发布，不能修改；请在 MIGRATIONS 末尾追加");
+    }
+
+    #[test]
+    fn upgrade_keeps_every_row_and_backs_up_first() {
+        let d = dir();
+        let c = v1(&d);
+        let before: Vec<i64> = ["payments", "products", "skus", "evidence", "events", "users", "fx_rates"].iter().map(|t| count(&c, t)).collect();
+        // 模拟将来的一次升级：加一列，并搬移数据
+        let steps: &[Step] = &[|c| { c.execute_batch("ALTER TABLE payments ADD COLUMN tag TEXT NOT NULL DEFAULT ''; UPDATE payments SET tag=platform;")?; Ok(()) }];
+        let c = upgrade(c, &d.join("b"), steps).unwrap();
+        assert_eq!(version(&c).unwrap(), 2);
+        let after: Vec<i64> = ["payments", "products", "skus", "evidence", "events", "users", "fx_rates"].iter().map(|t| count(&c, t)).collect();
+        assert_eq!(before, after);
+        assert_eq!(c.query_row("SELECT count(*) FROM payments WHERE tag=platform", [], |r| r.get::<_, i64>(0)).unwrap(), before[0]);
+        assert!(std::fs::read_dir(d.join("b")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("before-upgrade-v1-")));
+        // 再次启动不重复升级
+        assert_eq!(version(&upgrade(c, &d.join("b"), steps).unwrap()).unwrap(), 2);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn failed_upgrade_changes_nothing() {
+        let d = dir();
+        let c = v1(&d);
+        let steps: &[Step] = &[|c| { c.execute_batch("ALTER TABLE payments ADD COLUMN tag TEXT")?; Ok(()) }, |c| { c.execute_batch("DELETE FROM users; SELECT * FROM no_such_table")?; Ok(()) }];
+        let e = upgrade(c, &d.join("b"), steps).unwrap_err();
+        assert!(format!("{e:#}").contains("已全部撤销"), "{e:#}");
+        let c = Connection::open(d.join("finance.db")).unwrap();
+        assert_eq!((version(&c).unwrap(), count(&c, "users")), (1, 3));
+        assert!(c.prepare("SELECT tag FROM payments").is_err(), "第一步也要撤销");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn older_program_refuses_newer_database() {
+        let d = dir();
+        let c = v1(&d);
+        c.pragma_update(None, "user_version", VERSION + 1).unwrap();
+        assert!(upgrade(c, &d.join("b"), MIGRATIONS).is_err());
+        assert!(open(&d.join("finance.db")).is_err());
+        let c = Connection::open(d.join("finance.db")).unwrap();
+        assert_eq!(count(&c, "payments"), 7, "拒绝时不能动数据");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// 新程序直接读 0.1.0 的数据库：每笔申请的每个字段都要读得出来。
+    #[test]
+    fn reads_every_payment_written_by_0_1_0() {
+        let d = dir();
+        let c = upgrade(v1(&d), &d.join("b"), MIGRATIONS).unwrap();
+        let ps = payments(&c, "1 ORDER BY p.rowid", []).unwrap();
+        assert_eq!(ps.len(), 7);
+        let old: Payment = serde_json::from_str(include_str!("../../core/tests/fixtures/payment-0.1.0.json")).unwrap();
+        assert_eq!(ps.iter().find(|p| p.id == old.id).unwrap(), &old);
+        assert!(ps.iter().any(|p| p.products.iter().any(|x| x.title == "第二件商品 【包邮】 全角符号～")), "标题必须原样保留");
+        std::fs::remove_dir_all(d).unwrap();
+    }
 }

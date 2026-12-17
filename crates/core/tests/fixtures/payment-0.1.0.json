@@ -1,0 +1,108 @@
+{
+ "id": "f59c3a99-4313-4ed4-9690-7898d9b290d3",
+ "kind": "reimburse",
+ "platform": "TB",
+ "platform_other": "",
+ "txn_date": "2026-12-01",
+ "currency": "HKD",
+ "pay_method": "alipay_hk",
+ "card_no": "",
+ "products": [
+  {
+   "title": "样本：港币",
+   "url": "https://example.com/item/1",
+   "skus": [
+    {
+     "specs": [
+      {
+       "name": "",
+       "value": "M3"
+      },
+      {
+       "name": "",
+       "value": "10mm"
+      },
+      {
+       "name": "",
+       "value": ""
+      }
+     ],
+     "qty": 10,
+     "unit_price": "0.25",
+     "url": ""
+    },
+    {
+     "specs": [
+      {
+       "name": "规格",
+       "value": "M2"
+      }
+     ],
+     "qty": 4,
+     "unit_price": "0.5",
+     "url": ""
+    }
+   ]
+  },
+  {
+   "title": "第二件商品 【包邮】 全角符号～",
+   "url": "https://example.com/item/2",
+   "skus": [
+    {
+     "specs": [
+      {
+       "name": "",
+       "value": "标准"
+      }
+     ],
+     "qty": 1,
+     "unit_price": "99.9",
+     "url": ""
+    }
+   ]
+  }
+ ],
+ "delivery_fee": "8",
+ "adjustment": "-2.5",
+ "note": "样本备注",
+ "owner_id": 1,
+ "owner_name": "Chan Tai Man",
+ "owner_abbr": "CHA",
+ "status": "final_review",
+ "seq": 6,
+ "rate": "1",
+ "rate_source": "hkd",
+ "rate_note": "港币无需折算",
+ "purchase_approved": false,
+ "approved_hkd": null,
+ "evidence": [
+  {
+   "id": "cd00323e-5c22-49a6-80bc-2d3d2b2b9e00",
+   "kind": "delivered",
+   "sha256": "a6296fc0d9aab899e081bb8f5b7bdb9d0c8a0365d0ebece449877c74c58f5df1",
+   "size": 334
+  },
+  {
+   "id": "e23e5360-f68c-45cc-8b8f-7575373d7a17",
+   "kind": "payment",
+   "sha256": "2632d9c92d72a73fec16adb6384d33df5ea9af59cf1f0aac5b59f15424d9dd43",
+   "size": 334
+  },
+  {
+   "id": "660ab945-94a4-460c-aea2-2c4bb8abe0b3",
+   "kind": "photo",
+   "sha256": "9a610de3e46d2cea5142f1c3478191c6566160d91ea765eacf46b2025bac9131",
+   "size": 335
+  }
+ ],
+ "events": [
+  {
+   "at": "2026-12-18 06:16:20",
+   "actor": "Chan Tai Man",
+   "text": "提交 → 最终审核，HK$109.90，汇率 1（港币无需折算）"
+  }
+ ],
+ "version": 2,
+ "rev": 30,
+ "updated_at": "2026-12-18 06:16:20"
+}

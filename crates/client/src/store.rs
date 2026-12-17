@@ -12,11 +12,15 @@ pub struct Store {
     pub keychain: bool,
 }
 
+/// 本机缓存的升级步骤，规则同服务端：只在末尾追加，只增不删，未上传的内容必须保留。
+const MIGRATIONS: &[&str] = &[];
+const VERSION: i64 = 1 + MIGRATIONS.len() as i64;
+
 pub struct Pending { pub id: String, pub payment: String, pub kind: EvidenceKind, pub jpeg: Vec<u8> }
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let c = Connection::open(path)?;
+        let mut c = Connection::open(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -32,6 +36,16 @@ impl Store {
             -- 换账号时，原账号尚未上传的内容暂存在这里，等该账号再次登录时取回。
             CREATE TABLE IF NOT EXISTS stash_payments(account TEXT NOT NULL, id TEXT NOT NULL, json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS stash_pending(account TEXT NOT NULL, id TEXT NOT NULL, payment TEXT NOT NULL, kind TEXT NOT NULL, jpeg BLOB NOT NULL);")?;
+        // 0.1.0 没有记录版本，它的表结构就是上面的版本 1。
+        let from: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        // 不能清空重来：里面可能有还没上传的草稿和图片。
+        anyhow::ensure!(from <= VERSION, "本机数据来自更新版本的客户端，请安装最新版。为保护未上传的草稿，没有打开它");
+        if from < VERSION {
+            let tx = c.transaction()?;
+            for m in MIGRATIONS.iter().skip((from.max(1) - 1) as usize) { tx.execute_batch(m)?; }
+            tx.pragma_update(None, "user_version", VERSION)?;
+            tx.commit()?;
+        }
         let mut s = Store { c, dir: path.parent().unwrap_or(Path::new(".")).into(), token: None, keychain: false };
         // 旧版本没有单独记录账号；必须在登录失效、资料被清除之前补上，否则认不出草稿是谁的。
         if s.get("account").is_none() {
@@ -287,6 +301,26 @@ mod tests {
         let mut s = Store::open(&path).unwrap();
         s.sign_in("http://a", &user("old@x.hk"), "new").unwrap();
         assert_eq!(s.payments().unwrap().len(), 1);
+    }
+    /// 0.1.0 的缓存没有版本号；升级后未上传的草稿必须还在。版本更新的缓存不能被打开，更不能清空。
+    #[test]
+    fn cache_upgrades_keep_drafts_and_newer_caches_are_left_alone() {
+        std::env::set_var("FINANCE_NO_KEYCHAIN", "1");
+        let path = std::env::temp_dir().join(format!("{}.db", uuid::Uuid::new_v4()));
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE payments(id TEXT PRIMARY KEY, json TEXT NOT NULL, dirty INTEGER NOT NULL);
+                CREATE TABLE pending(id TEXT PRIMARY KEY, payment TEXT NOT NULL, kind TEXT NOT NULL, jpeg BLOB NOT NULL);
+                CREATE TABLE blobs(id TEXT PRIMARY KEY, jpeg BLOB NOT NULL);").unwrap();
+            c.execute("INSERT INTO payments VALUES('x',?1,1)", [include_str!("../../core/tests/fixtures/payment-0.1.0.json")]).unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!((s.payments().unwrap().len(), s.payments().unwrap()[0].1), (1, true));
+        drop(s);
+        Connection::open(&path).unwrap().pragma_update(None, "user_version", VERSION + 1).unwrap();
+        assert!(Store::open(&path).is_err());
+        assert_eq!(Connection::open(&path).unwrap().query_row("SELECT count(*) FROM payments", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
     #[test]
     fn newer_server_version_never_overwrites_unsent_edits() {

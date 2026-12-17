@@ -34,6 +34,7 @@ pub struct App {
     pub fx: HashMap<(NaiveDate, Currency), RateInfo>,
     pub fx_asked: HashMap<(NaiveDate, Currency), Instant>,
     fx_alert: Option<String>,
+    outdated: Option<String>,
     offline: Option<String>,
     busy: usize,
     next_sync: Instant,
@@ -98,7 +99,7 @@ impl App {
         let mut a = App {
             store, tx, msgs, msg_tx, me, list: vec![], pending: vec![], page: Page::Mine, back: Page::Mine, edit: None, note: String::new(), bom: None,
             confirm_delete: false, viewer: None, textures: HashMap::new(), fetching: HashSet::new(), fx: HashMap::new(), fx_asked: HashMap::new(),
-            fx_alert: None, offline: None, busy: 0, next_sync: Instant::now(), last_sync: None, toasts: vec![], search: String::new(), filter: None,
+            fx_alert: None, outdated: None, offline: None, busy: 0, next_sync: Instant::now(), last_sync: None, toasts: vec![], search: String::new(), filter: None,
             picked: BTreeSet::new(), export_status: Status::Approved, export_evidence: true, rate_date: today(), rate_ccy: Currency::Cny,
             rate_text: String::new(), rate_note: String::new(), server, token: String::new(), login: None, confirm_logout: false, confirm_paid: None, paid_changed: false, reviewed: None, broken: HashSet::new(), paid_checked: false, budget, budget_edit: None, ai_help: false, prefs, new_open: false, tour: None,
             logo: texture(&cc.egui_ctx, "logo", include_bytes!("../assets/team-logo-medium.png"), 600),
@@ -205,7 +206,8 @@ impl App {
                     self.reload();
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
-                Msg::Synced { me, fx_alert, today_rate, budget } => {
+                Msg::Synced { me, fx_alert, today_rate, budget, min_client } => {
+                    self.outdated = older_than(env!("CARGO_PKG_VERSION"), &min_client).then_some(min_client);
                     self.budget = budget;
                     self.me = Some(me);
                     if !self.prefs.toured && self.tour.is_none() { self.start_tour(); }
@@ -704,6 +706,11 @@ impl eframe::App for App {
             return self.overlays(ctx);
         }
         self.sidebar(ctx);
+        if let Some(v) = self.outdated.clone() {
+            TopBottomPanel::top("outdated").show_separator_line(false).frame(Frame::new().fill(pal().red_soft).inner_margin(Margin::symmetric(26, 10))).show(ctx, |ui| {
+                ui.label(RichText::new(t!("这个版本太旧了（{}），服务器需要 {v} 或更新的版本。请安装新版，否则部分功能无法使用。", env!("CARGO_PKG_VERSION"))).font(FontId::new(13.5, bold())).color(pal().red));
+            });
+        }
         if let Some(a) = self.fx_alert.clone() {
             TopBottomPanel::top("fx").show_separator_line(false).frame(Frame::new().fill(pal().amber_soft).inner_margin(Margin::symmetric(26, 10))).show(ctx, |ui| {
                 ui.label(RichText::new(t!("注意：{}", tr(&a))).font(FontId::new(13.5, bold())).color(pal().amber));

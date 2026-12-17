@@ -1,0 +1,9 @@
+#!/bin/sh
+# 推送 main 或版本号标签前跑完整检查；GitHub 只在版本号标签上运行工作流，平时全靠这一步。
+# 临时跳过：git push --no-verify（之后务必补跑 tools/check.sh）
+while read -r _ _ ref _; do
+    case "$ref" in
+        refs/heads/main|refs/tags/v*) exec "$(git rev-parse --show-toplevel)/tools/check.sh" ;;
+    esac
+done
+exit 0

@@ -14,4 +14,6 @@ fi
 export FINANCE_NO_KEYCHAIN=1
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+# 装了 cargo-audit 就顺便检查依赖漏洞（cargo install cargo-audit --locked）
+if command -v cargo-audit >/dev/null 2>&1; then cargo audit; fi
 echo "全部通过"

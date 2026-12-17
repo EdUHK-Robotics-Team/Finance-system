@@ -1,0 +1,7 @@
+#!/bin/sh
+# 提交标题格式，见 docs/分支管理.md
+head -1 "$1" | grep -qE '^(feat|fix|docs|refactor|test|build|chore)(\([a-z0-9-]+\))?: .+' && exit 0
+case "$(head -1 "$1")" in Merge*|Revert*|fixup!*|squash!*) exit 0 ;; esac
+echo "提交标题需写成“类型: 做了什么”，类型为 feat、fix、docs、refactor、test、build、chore。" >&2
+echo "例如：fix: 登录失效时保留未上传的草稿" >&2
+exit 1

@@ -21,6 +21,7 @@ fn verify(p: &Path) -> Result<()> {
     ensure!(r == "ok", "数据库完整性校验失败：{r}");
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(v > 0, "不是本系统的数据库");
+    ensure!(v <= db::VERSION, "这份备份来自更新版本的服务端（数据库版本 {v}），请先升级服务端再恢复");
     Ok(())
 }
 

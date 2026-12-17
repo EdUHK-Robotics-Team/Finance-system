@@ -76,7 +76,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(&cfg.data_dir)?;
-    let c = db::open(&cfg.db_path())?;
+    let c = db::open_and_upgrade(&cfg.db_path(), &cfg.backup_dir)?;
     match a[..] {
         [] | ["serve"] => serve(cfg, c),
         ["add-user", email, name, ref roles @ ..] => {
@@ -150,7 +150,7 @@ mod tests {
     /// 持有数据库时出错，只影响那一个请求。
     #[test]
     fn one_crash_does_not_take_down_the_service() {
-        let c = db::open(Path::new(":memory:")).unwrap();
+        let c = db::open_and_upgrade(Path::new(":memory:"), Path::new(".")).unwrap();
         let app = App { cfg: Config::from_env().unwrap(), db: Mutex::new(c), limits: Default::default(), last_fetch: Mutex::new(None), backup_error: Mutex::new(None) };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut c = app.db();

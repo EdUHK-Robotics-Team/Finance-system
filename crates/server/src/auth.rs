@@ -100,7 +100,7 @@ mod tests {
             bad[k] = v;
             assert!(check_claims(&bad, "cid", "n", 100).is_err(), "{k}");
         }
-        let c = db::open(std::path::Path::new(":memory:")).unwrap();
+        let c = db::open_and_upgrade(std::path::Path::new(":memory:"), std::path::Path::new(".")).unwrap();
         assert!(bind(&c, &id).is_err(), "不在名单中");
         db::add_user(&c, "a@x.hk", "Ann Lee", "", false, false).unwrap();
         assert_eq!(bind(&c, &id).unwrap().abbr, "ANN");
