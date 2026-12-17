@@ -53,7 +53,12 @@ pub struct App {
     login: Option<Arc<AtomicBool>>,
     pub confirm_logout: bool,
     /// 等待二次确认的“标记为已报销”。
-    confirm_paid: Option<Vec<String>>,
+    confirm_paid: Option<Vec<Payment>>,
+    paid_changed: bool,
+    /// 正在审核的申请，以及打开时（或上次确认核对时）的内容标识。
+    pub reviewed: Option<(String, String)>,
+    /// 无法解码的凭证。
+    pub broken: HashSet<String>,
     paid_checked: bool,
     pub budget: Option<Budget>,
     /// 正在编辑的预算：金额与起始日。
@@ -95,7 +100,7 @@ impl App {
             confirm_delete: false, viewer: None, textures: HashMap::new(), fetching: HashSet::new(), fx: HashMap::new(), fx_asked: HashMap::new(),
             fx_alert: None, offline: None, busy: 0, next_sync: Instant::now(), last_sync: None, toasts: vec![], search: String::new(), filter: None,
             picked: BTreeSet::new(), export_status: Status::Approved, export_evidence: true, rate_date: today(), rate_ccy: Currency::Cny,
-            rate_text: String::new(), rate_note: String::new(), server, token: String::new(), login: None, confirm_logout: false, confirm_paid: None, paid_checked: false, budget, budget_edit: None, ai_help: false, prefs, new_open: false, tour: None,
+            rate_text: String::new(), rate_note: String::new(), server, token: String::new(), login: None, confirm_logout: false, confirm_paid: None, paid_changed: false, reviewed: None, broken: HashSet::new(), paid_checked: false, budget, budget_edit: None, ai_help: false, prefs, new_open: false, tour: None,
             logo: texture(&cc.egui_ctx, "logo", include_bytes!("../assets/team-logo-medium.png"), 600),
             emblem: texture(&cc.egui_ctx, "emblem", include_bytes!("../assets/team-emblem.png"), 256),
         };
@@ -112,7 +117,7 @@ impl App {
         self.toasts.retain(|t| t.0 != text);
         self.toasts.push((text, error, Instant::now()));
     }
-    pub fn ask_paid(&mut self, ids: Vec<String>) { self.confirm_paid = Some(ids); self.paid_checked = false; }
+    pub fn ask_paid(&mut self, list: &[Payment]) { self.confirm_paid = Some(list.to_vec()); self.paid_checked = false; self.paid_changed = false; }
     pub fn is_finance(&self) -> bool { self.me.as_ref().is_some_and(|m| m.is_finance) }
     pub fn my_id(&self) -> i64 { self.me.as_ref().map(|m| m.id).unwrap_or(-1) }
     pub fn soon(&mut self) { self.next_sync = Instant::now() + Duration::from_secs(2); }
@@ -150,6 +155,7 @@ impl App {
         self.note.clear();
         self.confirm_delete = false;
         self.back = if matches!(self.page, Page::Detail(_)) { Page::Mine } else { self.page.clone() };
+        self.reviewed = None;
         self.page = Page::Detail(id.into());
     }
 
@@ -208,6 +214,7 @@ impl App {
                     self.offline = None;
                     self.last_sync = Some(chrono::Local::now());
                 }
+                Msg::Acted(id, seen) => if self.reviewed.as_ref().is_some_and(|r| r.0 == id) { self.reviewed = Some((id, seen)); },
                 Msg::Offline(e) => self.offline = Some(e),
                 Msg::Changed => self.reload(),
                 Msg::Evidence(id) => { self.fetching.remove(&id); }
@@ -433,7 +440,7 @@ impl App {
                         if primary(ui, t!("导出 Excel + FO 表")).clicked() {
                             if let Some(dir) = rfd::FileDialog::new().set_title(t!("选择导出位置")).pick_folder() { self.send(Cmd::Export { ids: ids.clone(), dir, evidence: self.export_evidence }); }
                         }
-                        if self.export_status == Status::Approved && ui.button(t!("标记为已报销…")).clicked() { self.ask_paid(ids.clone()); }
+                        if self.export_status == Status::Approved && ui.button(t!("标记为已报销…")).clicked() { let list: Vec<Payment> = chosen.iter().map(|p| (*p).clone()).collect(); self.ask_paid(&list); }
                     });
                     ui.checkbox(&mut self.export_evidence, t!("附上凭证 PDF"));
                 });
@@ -596,9 +603,16 @@ impl App {
             });
             if r.should_close() { self.ai_help = false; }
         }
-        if let Some(ids) = self.confirm_paid.clone() {
-            // 以最新数据为准：期间被退回的申请不再计入。
-            let ps: Vec<&Payment> = self.list.iter().map(|x| &x.0).filter(|p| ids.contains(&p.id) && p.status == Status::Approved).collect();
+        if let Some(listed) = self.confirm_paid.clone() {
+            // 列出后又有变化：更新列表、取消勾选，让财务重新核对，不能带着旧的确认继续。
+            let now: Vec<Payment> = self.list.iter().map(|x| &x.0).filter(|p| p.status == Status::Approved && listed.iter().any(|l| l.id == p.id)).cloned().collect();
+            let same = now.len() == listed.len() && listed.iter().all(|l| now.iter().any(|p| p.seen() == l.seen() && p.id == l.id));
+            if !same {
+                self.paid_checked = false;
+                self.paid_changed = true;
+                self.confirm_paid = Some(now.clone());
+            }
+            let ps: Vec<&Payment> = now.iter().collect();
             let total: Decimal = ps.iter().filter_map(|p| p.total_hkd(p.rate)).sum();
             let (mut ok, mut cancel) = (false, ps.is_empty());
             let r = Modal::new("paid".into()).frame(dialog()).show(ctx, |ui| {
@@ -614,6 +628,7 @@ impl App {
                         });
                     }
                 });
+                if self.paid_changed { notice(ui, t!("列表刚刚有更新，请重新核对。"), pal().red, pal().red_soft); }
                 notice(ui, t!("标记后不能撤销。"), pal().amber, pal().amber_soft);
                 ui.checkbox(&mut self.paid_checked, t!("我已核对，以上款项确实已经报销"));
                 ui.horizontal(|ui| {
@@ -621,8 +636,7 @@ impl App {
                     cancel |= ui.button(t!("取消")).clicked();
                 });
             });
-            let ids: Vec<String> = ps.iter().map(|p| p.id.clone()).collect();
-            if ok { self.send(Cmd::MarkPaid(ids)); }
+            if ok && same { self.send(Cmd::MarkPaid(ps.iter().map(|p| (p.id.clone(), p.version, p.seen())).collect())); }
             if ok || cancel || r.should_close() { self.confirm_paid = None; }
         }
         if let Some((mut text, mut since)) = self.budget_edit.clone() {

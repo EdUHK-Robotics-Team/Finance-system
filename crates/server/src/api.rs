@@ -200,10 +200,22 @@ async fn action(State(a): State<Shared>, h: HeaderMap, Path(id): Path<String>, J
             let p = find(&a.db())?;
             (p.rate.is_none() || p.rate_source == RateSource::Fallback).then(|| fx::resolve(&a, p.txn_date, p.currency)).transpose()?
         } else { None };
+        // 终审前逐张打开凭证。之后若有增减，下面的 seen 核对会发现。
+        if r.action == Action::Approve {
+            let p = find(&a.db())?;
+            if p.status == Status::FinalReview { check_evidence(&a, &p)?; }
+        }
         let mut c = a.db();
         let tx = c.transaction()?;
         let mut p = find(&tx)?;
         if p.version != r.version { return fail(StatusCode::CONFLICT, "这笔申请刚刚有更新，请查看最新内容后再操作"); }
+        if matches!(r.action, Action::Approve | Action::Return | Action::Reject | Action::MarkPaid) {
+            match &r.seen {
+                None => return bad("客户端版本过旧，请更新后再审核"),
+                Some(s) if *s != p.seen() => return fail(StatusCode::CONFLICT, "这笔申请刚刚有更新，请查看最新内容后再操作"),
+                _ => {}
+            }
+        }
         let next = match p.next(r.action, &me, &r.note) { Ok(s) => s, Err(e) => return bad(e) };
         let mut text = r.action.label().to_string();
         match r.action {
@@ -252,11 +264,21 @@ pub fn write_blob(dir: &std::path::Path, sha: &str, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// 每张凭证都必须存在、未被改动并且打得开。
+fn check_evidence(a: &App, p: &Payment) -> Result<()> {
+    for e in &p.evidence {
+        let ok = std::fs::read(blob_path(&a.cfg.evidence_dir(), &e.sha256)).is_ok_and(|b| auth::hex(&Sha256::digest(&b)) == e.sha256 && evidence::verify(&b).is_ok());
+        if !ok { return bad(format!("“{}”里有图片打不开，请退回并让申请人重新上传", e.kind.label())); }
+    }
+    Ok(())
+}
+
 async fn put_evidence(State(a): State<Shared>, h: HeaderMap, Path((pid, kind, id)): Path<(String, String, String)>, body: Bytes) -> Res<Json<Payment>> {
     blocking(move || {
         let me = user(&a, &bearer(&h))?;
         let Ok(kind) = kind.parse::<EvidenceKind>() else { return bad("凭证类型不正确") };
-        if uuid::Uuid::parse_str(&id).is_err() || !body.starts_with(&[0xFF, 0xD8, 0xFF]) { return bad("凭证必须是 JPEG 图片"); }
+        if uuid::Uuid::parse_str(&id).is_err() { return bad("凭证 ID 不正确"); }
+        if let Err(e) = evidence::verify(&body) { return bad(format!("凭证无法使用：{e}")); }
         let mut c = a.db();
         let tx = c.transaction()?;
         let Some(p) = db::payment(&tx, &pid)?.filter(|p| p.owner_id == me.id) else { return fail(StatusCode::NOT_FOUND, "找不到这笔申请") };

@@ -1,5 +1,5 @@
 //! 凭证图片压缩与 PDF 合并。
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use image::{imageops::FilterType, DynamicImage, GenericImageView, ImageDecoder, ImageReader, RgbImage};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use std::{fmt::Write as _, io::Cursor};
@@ -36,6 +36,19 @@ pub fn compress(bytes: &[u8]) -> Result<Vec<u8>> {
         }
     }
     Ok(best)
+}
+
+/// 确认这是一张完整、打得开的 JPEG。服务器接收和终审时都要检查，不能只看文件头。
+pub fn verify(jpeg: &[u8]) -> Result<()> {
+    // 解码器会容忍截断的文件并用灰色补齐，所以先确认有结尾标记。
+    ensure!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]) && jpeg.ends_with(&[0xFF, 0xD9]), "图片不完整");
+    let mut r = ImageReader::with_format(Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    let mut limits = image::Limits::default();
+    (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(20_000), Some(20_000), Some(64 << 20));
+    r.limits(limits);
+    let (w, h) = r.decode().context("图片打不开")?.dimensions();
+    ensure!(w >= 16 && h >= 16, "图片太小，看不清内容");
+    Ok(())
 }
 
 fn flatten(img: DynamicImage) -> RgbImage {
@@ -154,5 +167,16 @@ mod tests {
         assert_eq!(text.matches("\nq 0 ").count(), 2, "横图需要旋转");
         if let Ok(p) = std::env::var("PDF_OUT") { std::fs::write(p, pdf).unwrap(); }
         assert!(compress(b"not an image").is_err());
+    }
+
+    #[test]
+    fn only_complete_images_pass() {
+        let png = { let mut b = vec![]; RgbImage::from_fn(300, 200, |x, y| image::Rgb([x as u8, y as u8, 90])).write_to(&mut Cursor::new(&mut b), image::ImageFormat::Png).unwrap(); b };
+        let good = compress(&png).unwrap();
+        verify(&good).unwrap();
+        assert!(verify(&[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]).is_err(), "只有文件头");
+        assert!(verify(&[&[0xFF, 0xD8, 0xFF, 0xE0][..], &[7; 500], &[0xFF, 0xD9]].concat()).is_err(), "头尾正确但内容无效");
+        assert!(verify(&good[..good.len() / 2]).is_err(), "截断");
+        assert!(verify(&png).is_err(), "不是 JPEG");
     }
 }

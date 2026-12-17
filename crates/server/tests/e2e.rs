@@ -56,7 +56,7 @@ fn req(s: &Server, token: &str, method: &str, path: &str, body: Option<Value>) -
 }
 fn pay(v: Value) -> Payment { serde_json::from_value(v).unwrap() }
 fn act(s: &Server, t: &str, p: &Payment, a: Action, note: &str) -> (u16, Value) {
-    req(s, t, "POST", &format!("/api/payments/{}/action", p.id), Some(json!(ActionRequest { action: a, note: note.into(), version: p.version })))
+    req(s, t, "POST", &format!("/api/payments/{}/action", p.id), Some(json!(ActionRequest { action: a, note: note.into(), version: p.version, seen: Some(p.seen()) })))
 }
 fn today() -> chrono::NaiveDate { chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap()).date_naive() }
 fn draft(kind: Kind) -> Payment {
@@ -73,7 +73,14 @@ fn upload(s: &Server, t: &str, p: &Payment, k: EvidenceKind, bytes: &[u8]) -> (u
     let r = match r { Ok(r) | Err(ureq::Error::Status(_, r)) => r, Err(e) => panic!("{e}") };
     (r.status(), r.into_json().unwrap_or(Value::Null))
 }
-const JPG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+/// 真实可打开的图片；n 不同则内容不同。
+fn jpg(n: u8) -> Vec<u8> {
+    let (w, h) = (64u32, 64u32);
+    let mut b = b"BM".to_vec();
+    for v in [54 + w * h * 3, 0, 54, 40, w, h, 1 | 24 << 16, 0, w * h * 3, 0, 0, 0, 0] { b.extend(v.to_le_bytes()); }
+    for y in 0..h { for x in 0..w { b.extend([(x * 4) as u8, (y * 4) as u8, n.wrapping_mul(40)]); } }
+    evidence::compress(&b).unwrap()
+}
 
 #[test]
 #[allow(clippy::result_large_err)]
@@ -118,16 +125,18 @@ fn full_workflow() {
 
     // 凭证：缺一不可，旁人不可见
     assert_eq!(upload(&s, &ste, &p, EvidenceKind::Photo, b"GIF89a").0, 422);
-    assert_eq!(upload(&s, &bob, &p, EvidenceKind::Photo, JPG).0, 404);
-    assert_eq!(upload(&s, &ste, &p, EvidenceKind::Delivered, &[JPG, b"a"].concat()).0, 200);
-    let dup = pay(upload(&s, &ste, &p, EvidenceKind::Payment, &[JPG, b"a"].concat()).1);
+    assert_eq!(upload(&s, &bob, &p, EvidenceKind::Photo, &jpg(3)).0, 404);
+    assert_eq!(upload(&s, &ste, &p, EvidenceKind::Photo, &[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]).0, 422, "只有文件头的假图片");
+    assert_eq!(upload(&s, &ste, &p, EvidenceKind::Photo, &jpg(3)[..400]).0, 422, "截断的图片");
+    assert_eq!(upload(&s, &ste, &p, EvidenceKind::Delivered, &jpg(1)).0, 200);
+    let dup = pay(upload(&s, &ste, &p, EvidenceKind::Payment, &jpg(1)).1);
     assert!(act(&s, &ste, &p, Action::Submit, "").1["error"].as_str().unwrap().contains("同一张图片"));
     assert_eq!(req(&s, &ste, "DELETE", &format!("/api/evidence/{}", dup.evidence[1].id), None).0, 200);
-    assert_eq!(upload(&s, &ste, &p, EvidenceKind::Payment, &[JPG, b"b"].concat()).0, 200);
+    assert_eq!(upload(&s, &ste, &p, EvidenceKind::Payment, &jpg(2)).0, 200);
     let (c, v) = act(&s, &ste, &p, Action::Submit, "");
     assert_eq!(c, 422);
     assert!(v["error"].as_str().unwrap().contains("实物照片"));
-    let p = pay(upload(&s, &ste, &p, EvidenceKind::Photo, JPG).1);
+    let p = pay(upload(&s, &ste, &p, EvidenceKind::Photo, &jpg(3)).1);
     let ev = format!("/api/evidence/{}", p.evidence[0].id);
     assert_eq!(req(&s, &bob, "GET", &ev, None).0, 404);
     assert_eq!(req(&s, &fin, "GET", &ev, None).0, 200);
@@ -149,7 +158,7 @@ fn full_workflow() {
     assert_eq!(act(&s, &bob, &p, Action::Approve, "").0, 404);
     let p = pay(act(&s, &fin, &p, Action::Approve, "").1);
     assert_eq!(p.status, Status::Approved);
-    assert_eq!(upload(&s, &ste, &p, EvidenceKind::Photo, JPG).0, 422, "通过后凭证冻结");
+    assert_eq!(upload(&s, &ste, &p, EvidenceKind::Photo, &jpg(3)).0, 422, "通过后凭证冻结");
     let p = pay(act(&s, &fin, &p, Action::MarkPaid, "").1);
     assert_eq!(p.status, Status::Paid);
 
@@ -176,7 +185,7 @@ fn full_workflow() {
     let o = pay(act(&s, &fin, &o, Action::Submit, "").1);
     let o = pay(act(&s, &fin, &o, Action::Approve, "").1);
     assert_eq!(o.status, Status::AwaitingEvidence);
-    for (k, b) in EvidenceKind::ALL.iter().zip([b"x", b"y", b"z"]) { assert_eq!(upload(&s, &fin, &o, *k, &[JPG, b].concat()).0, 200); }
+    for (k, b) in EvidenceKind::ALL.iter().zip([4, 5, 6]) { assert_eq!(upload(&s, &fin, &o, *k, &jpg(b)).0, 200); }
     let o = pay(act(&s, &fin, &o, Action::Submit, "").1);
     let o = pay(act(&s, &fin, &o, Action::Approve, "").1);
     assert_eq!(o.status, Status::Approved);
@@ -221,6 +230,33 @@ fn full_workflow() {
     }
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(uploads().len(), 2);
+
+    // 财务只能批准自己看到的那一份内容
+    let d4 = draft(Kind::Reimburse);
+    let o = pay(req(&s, &ste, "PUT", &format!("/api/payments/{}", d4.id), Some(json!(d4))).1);
+    for (k, b) in EvidenceKind::ALL.iter().zip([1, 2, 3]) { assert_eq!(upload(&s, &ste, &o, *k, &jpg(b)).0, 200); }
+    let old = pay(act(&s, &ste, &o, Action::Submit, "").1);
+    assert_eq!(old.status, Status::FinalReview);
+    let o = pay(act(&s, &ste, &old, Action::Withdraw, "").1);
+    let extra = pay(upload(&s, &ste, &o, EvidenceKind::Photo, &jpg(5)).1);
+    let new = pay(act(&s, &ste, &extra, Action::Submit, "").1);
+    assert_eq!(act(&s, &fin, &old, Action::Approve, "").0, 409, "撤回重交后，旧页面的批准无效");
+    // 即使版本号相同，凭证不同也必须拒绝
+    let mut stale = new.clone();
+    stale.evidence.pop();
+    assert_eq!(act(&s, &fin, &stale, Action::Approve, "").0, 409);
+    let (c, v) = req(&s, &fin, "POST", &format!("/api/payments/{}/action", new.id), Some(json!({"action": "approve", "note": "", "version": new.version})));
+    assert_eq!(c, 422, "{v}");
+    // 凭证文件损坏时不能通过终审
+    let sha = &new.evidence[0].sha256;
+    let file = s.dir.join("data/evidence").join(&sha[..2]).join(sha);
+    let good = std::fs::read(&file).unwrap();
+    std::fs::write(&file, &good[..good.len() / 2]).unwrap();
+    assert_eq!(act(&s, &fin, &new, Action::Approve, "").0, 422);
+    std::fs::write(&file, good).unwrap();
+    let done = pay(act(&s, &fin, &new, Action::Approve, "").1);
+    assert_eq!(done.status, Status::Approved);
+    assert_eq!(act(&s, &fin, &new, Action::MarkPaid, "").0, 409);
 
     // 管理控制台
     let jar = run(&s.dir, &["admin-token", "adm@s.eduhk.hk"]);
@@ -293,9 +329,12 @@ fn abuse_and_failures_are_contained() {
     // 未登录者的图片在接收内容前就被拒绝；配额用完后拒绝但不影响其他功能
     let d = draft(Kind::Reimburse);
     let p = pay(req(&s, &ste, "PUT", &format!("/api/payments/{}", d.id), Some(json!(d))).1);
-    assert_eq!(upload(&s, "nope", &p, EvidenceKind::Photo, JPG).0, 401);
-    assert_eq!(upload(&s, &ste, &p, EvidenceKind::Photo, JPG).0, 200);
-    let big = [JPG, &vec![7u8; 1 << 20]].concat();
+    assert_eq!(upload(&s, "nope", &p, EvidenceKind::Photo, &jpg(3)).0, 401);
+    assert_eq!(upload(&s, &ste, &p, EvidenceKind::Photo, &jpg(3)).0, 200);
+    // 加入注释段，得到一张超过 1 MB 的有效图片
+    let small = jpg(8);
+    let pad = [&[0xFF, 0xFE, 0xFF, 0xFF][..], &[7; 65533]].concat();
+    let big = [&small[..2], &pad.repeat(17), &small[2..]].concat();
     assert_eq!(upload(&s, &ste, &p, EvidenceKind::Payment, &big).0, 507);
     assert_eq!(req(&s, &ste, "GET", "/api/sync", None).0, 200);
 

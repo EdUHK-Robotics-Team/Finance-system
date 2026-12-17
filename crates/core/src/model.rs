@@ -380,6 +380,14 @@ impl Payment {
         Some(self.lines(rate).iter().filter_map(|l| l.hkd).sum())
     }
 
+    /// 财务核对的是哪一份内容：版本、状态、汇率、金额和每张凭证。任何一项变化，这个值都会不同。
+    /// 凭证增减不改变 `version`，所以必须单独列入。
+    pub fn seen(&self) -> String {
+        let mut ev: Vec<String> = self.evidence.iter().map(|e| format!("{}:{}:{}", e.kind.code(), e.id, e.sha256)).collect();
+        ev.sort();
+        format!("{}|{}|{:?}|{:?}|{}", self.version, self.status.code(), self.rate.map(|r| r.normalize()), self.total_hkd(self.rate), ev.join(","))
+    }
+
     pub fn missing_evidence(&self) -> Vec<EvidenceKind> {
         EvidenceKind::ALL.iter().copied().filter(|k| !self.evidence.iter().any(|e| e.kind == *k)).collect()
     }
@@ -620,6 +628,9 @@ pub struct ActionRequest {
     pub action: Action,
     pub note: String,
     pub version: i64,
+    /// 财务操作必填：操作者屏幕上那份内容的 `Payment::seen()`。
+    #[serde(default)]
+    pub seen: Option<String>,
 }
 /// 财务为某一天补录汇率。
 #[derive(Debug, Serialize, Deserialize)]

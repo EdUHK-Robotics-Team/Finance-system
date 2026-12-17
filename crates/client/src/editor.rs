@@ -240,11 +240,21 @@ impl App {
         });
     }
 
+    /// 打开之后内容又变了（汇率更正、撤回重交、换了凭证），必须重新看过才能继续。
+    fn unchanged_since_opened(&mut self, ui: &mut Ui, p: &Payment) -> bool {
+        let now = p.seen();
+        if self.reviewed.as_ref().is_none_or(|r| r.0 != p.id) { self.reviewed = Some((p.id.clone(), now)); return true; }
+        if self.reviewed.as_ref().is_some_and(|r| r.1 == now) { return true; }
+        notice(ui, t!("你打开之后，这笔申请的内容有更新。请重新核对金额、明细和凭证。"), pal().amber, pal().amber_soft);
+        if ui.button(t!("我已重新核对")).clicked() { self.reviewed = Some((p.id.clone(), now)); }
+        false
+    }
+
     fn thumb(&mut self, ui: &mut Ui, id: &str) {
-        if !self.textures.contains_key(id) && !self.fetching.contains(id) {
+        if !self.textures.contains_key(id) && !self.fetching.contains(id) && !self.broken.contains(id) {
             let b = self.store.lock().unwrap().blob(id);
             match b {
-                Some(b) => if let Some(t) = texture(ui.ctx(), id, &b, 480) { self.textures.insert(id.into(), t); },
+                Some(b) => if let Some(t) = texture(ui.ctx(), id, &b, 480) { self.textures.insert(id.into(), t); } else { self.broken.insert(id.into()); },
                 None => { self.fetching.insert(id.into()); self.send(Cmd::FetchEvidence(id.into())); }
             }
         }
@@ -253,6 +263,7 @@ impl App {
                 let r = ui.add(Image::new(t).max_size(vec2(ui.available_width(), 120.0)).corner_radius(6).sense(Sense::click())).on_hover_cursor(CursorIcon::ZoomIn);
                 if r.clicked() { self.viewer = Some(id.into()); }
             }
+            None if self.broken.contains(id) => { ui.label(RichText::new(t!("图片打不开，请重新上传")).size(12.5).color(pal().red)); }
             None => { ui.spinner(); }
         }
     }
@@ -290,7 +301,7 @@ impl App {
                 let text = if buying { t!("提交采购申请") } else if missing.is_empty() { t!("提交最终审核") } else { t!("提交报销") };
                 let blocked = !buying && p.status == Status::AwaitingEvidence && !missing.is_empty();
                 if ui.add_enabled_ui(problems.is_empty() && !blocked, |ui| primary(ui, text)).inner.clicked() {
-                    self.send(Cmd::Action { id: p.id.clone(), action: Action::Submit, note: String::new() });
+                    self.send(Cmd::Action { id: p.id.clone(), action: Action::Submit, note: String::new(), seen: None });
                 }
                 if !problems.is_empty() {
                     ui.label(muted(t!("提交前还需要：")));
@@ -307,13 +318,17 @@ impl App {
                 }
             } else if mine && matches!(p.status, Status::Submitted | Status::FinalReview) {
                 ui.label(muted(if self.is_finance() { t!("这是你自己的申请，可以直接审核，也可以撤回修改。") } else { t!("财务正在处理。需要更改时可先撤回。") }));
-                if ui.button(t!("撤回修改")).clicked() { self.send(Cmd::Action { id: p.id.clone(), action: Action::Withdraw, note: String::new() }); }
+                if ui.button(t!("撤回修改")).clicked() { self.send(Cmd::Action { id: p.id.clone(), action: Action::Withdraw, note: String::new(), seen: None }); }
             }
             if self.is_finance() && p.status != Status::Draft {
                 let reviewing = matches!(p.status, Status::Submitted | Status::FinalReview);
                 let can_return = reviewing || p.status == Status::Approved;
-                if reviewing && primary(ui, if p.status == Status::Submitted { t!("批准采购") } else { t!("审核通过") }).clicked() {
-                    self.send(Cmd::Action { id: p.id.clone(), action: Action::Approve, note: self.note.clone() });
+                let unchanged = self.unchanged_since_opened(ui, p);
+                // 终审要看过全部凭证；有一张没显示出来就不能通过。
+                let shown = p.status != Status::FinalReview || p.evidence.iter().all(|e| self.textures.contains_key(&e.id));
+                if reviewing && !shown { ui.label(RichText::new(t!("凭证图片全部显示后才能通过。")).size(12.5).color(pal().amber)); }
+                if reviewing && ui.add_enabled_ui(unchanged && shown, |ui| primary(ui, if p.status == Status::Submitted { t!("批准采购") } else { t!("审核通过") })).inner.clicked() {
+                    self.send(Cmd::Action { id: p.id.clone(), action: Action::Approve, note: self.note.clone(), seen: Some((p.version, p.seen())) });
                     self.note.clear();
                 }
                 if can_return || (!mine && p.status == Status::AwaitingEvidence) {
@@ -321,13 +336,13 @@ impl App {
                     ui.add_enabled_ui(!self.note.trim().is_empty(), |ui| ui.horizontal(|ui| {
                         for (a, show) in [(Action::Return, can_return), (Action::Reject, p.status != Status::Approved)] {
                             let hit = show && if a == Action::Reject { danger(ui, &a.show()) } else { ui.button(a.show()) }.clicked();
-                            if hit { self.send(Cmd::Action { id: p.id.clone(), action: a, note: self.note.clone() }); self.note.clear(); }
+                            if hit { self.send(Cmd::Action { id: p.id.clone(), action: a, note: self.note.clone(), seen: Some((p.version, p.seen())) }); self.note.clear(); }
                         }
                     }));
                 }
             }
             // 放在下方，避免连续点击“审核通过”时误触。
-            if self.is_finance() && p.status == Status::Approved && ui.button(t!("标记为已报销…")).clicked() { self.ask_paid(vec![p.id.clone()]); }
+            if self.is_finance() && p.status == Status::Approved && ui.button(t!("标记为已报销…")).clicked() { self.ask_paid(std::slice::from_ref(p)); }
             if !p.evidence.is_empty() && ui.button(t!("导出凭证 PDF")).clicked() {
                 let name = format!("{}.pdf", p.code().unwrap_or_else(|| "evidence".into()));
                 if let Some(to) = rfd::FileDialog::new().set_file_name(name).add_filter("PDF", &["pdf"]).save_file() { self.send(Cmd::Pdf { id: p.id.clone(), to }); }

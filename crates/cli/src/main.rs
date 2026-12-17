@@ -142,7 +142,7 @@ impl Api {
     }
     fn save(&self, p: &Payment) -> Result<Payment> { Self::done(self.req("PUT", &format!("/api/payments/{}", p.id)).send_json(p)) }
     fn act(&self, p: &Payment, action: Action) -> Result<Payment> {
-        Self::done(self.req("POST", &format!("/api/payments/{}/action", p.id)).send_json(ActionRequest { action, note: String::new(), version: p.version }))
+        Self::done(self.req("POST", &format!("/api/payments/{}/action", p.id)).send_json(ActionRequest { action, note: String::new(), version: p.version, seen: None }))
     }
     fn upload(&self, id: &str, kind: EvidenceKind, jpg: &[u8]) -> Result<Payment> {
         Self::done(self.req("PUT", &format!("/api/payments/{id}/evidence/{}/{}", kind.code(), uuid::Uuid::new_v4())).send_bytes(jpg))

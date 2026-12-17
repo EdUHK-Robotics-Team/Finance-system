@@ -16,7 +16,8 @@ use std::{
 
 pub enum Cmd {
     Sync,
-    Action { id: String, action: Action, note: String },
+    /// seen：财务操作时屏幕上那份内容的标识；申请人自己的操作为 None。
+    Action { id: String, action: Action, note: String, seen: Option<(i64, String)> },
     Delete(String),
     AddEvidence { payment: String, kind: EvidenceKind, files: Vec<PathBuf> },
     DeleteEvidence(String),
@@ -26,13 +27,15 @@ pub enum Cmd {
     SetBudget(Budget),
     Pdf { id: String, to: PathBuf },
     Export { ids: Vec<String>, dir: PathBuf, evidence: bool },
-    MarkPaid(Vec<String>),
+    MarkPaid(Vec<(String, i64, String)>),
     Logout,
 }
 
 pub enum Msg {
     LoggedIn(Session),
     Synced { me: User, fx_alert: Option<String>, today_rate: RateInfo, budget: Option<Budget> },
+    /// 本人刚完成的操作带来的新内容，不需要重新核对。
+    Acted(String, String),
     Offline(String),
     /// 缓存已改变，重新读取。
     Changed,
@@ -104,16 +107,35 @@ impl Worker {
     fn handle(&self, cmd: Cmd) -> Result<()> {
         match cmd {
             Cmd::Sync => self.sync(),
-            Cmd::Action { id, action, note } => {
+            Cmd::Action { id, action, note, seen: Some((version, seen)) } => {
+                // 按屏幕上的版本提交，不先同步：内容若已变化，由服务器拒绝，而不是批准没看过的内容。
+                if let Err(e) = self.decide(&id, action, &note, version, &seen) {
+                    if code(&e) == Some(409) { self.sync()?; }
+                    return Err(e);
+                }
+                self.say(Msg::Info(t!("已{}", action.show())));
+                self.sync()
+            }
+            Cmd::Action { id, action, note, seen: None } => {
                 self.sync()?;
                 self.act(&id, action, &note)?;
                 self.say(Msg::Info(t!("已{}", action.show())));
                 self.sync()
             }
-            Cmd::MarkPaid(ids) => {
-                self.sync()?;
-                for id in &ids { self.act(id, Action::MarkPaid, "")?; }
-                self.say(Msg::Info(t!("已将 {} 笔标记为已报销", ids.len())));
+            Cmd::MarkPaid(list) => {
+                let (mut done, mut failed) = (0, vec![]);
+                for (id, version, seen) in &list {
+                    match self.decide(id, Action::MarkPaid, "", *version, seen) {
+                        Ok(()) => done += 1,
+                        Err(e) if code(&e) == Some(401) => return Err(e),
+                        Err(e) => {
+                            let name = self.store.lock().unwrap().payment(id)?.and_then(|(p, _)| p.code()).unwrap_or_else(|| id.clone());
+                            failed.push(format!("{name}：{e}"));
+                        }
+                    }
+                }
+                if done > 0 { self.say(Msg::Info(t!("已将 {done} 笔标记为已报销"))); }
+                if !failed.is_empty() { self.say(Msg::Error(t!("{} 笔没有标记：\n{}", failed.len(), failed.join("\n")))); }
                 self.sync()
             }
             Cmd::SetBudget(b) => {
@@ -189,8 +211,17 @@ impl Worker {
     fn act(&self, id: &str, action: Action, note: &str) -> Result<()> {
         let (p, dirty) = self.store.lock().unwrap().payment(id)?.context(t!("这笔申请已不存在，请查看列表"))?;
         if dirty { bail!("{}", t!("修改还没有上传成功，请稍后再试")); }
-        let r: Payment = self.api()?.send("POST", &format!("/api/payments/{id}/action"), ActionRequest { action, note: note.into(), version: p.version })?;
+        let r: Payment = self.api()?.send("POST", &format!("/api/payments/{id}/action"), ActionRequest { action, note: note.into(), version: p.version, seen: None })?;
         self.store.lock().unwrap().pulled(&r)?;
+        self.say(Msg::Changed);
+        Ok(())
+    }
+
+    /// 财务操作：只对操作者看到的那一份内容生效。
+    fn decide(&self, id: &str, action: Action, note: &str, version: i64, seen: &str) -> Result<()> {
+        let r: Payment = self.api()?.send("POST", &format!("/api/payments/{id}/action"), ActionRequest { action, note: note.into(), version, seen: Some(seen.into()) })?;
+        self.store.lock().unwrap().pulled(&r)?;
+        self.say(Msg::Acted(r.id.clone(), r.seen()));
         self.say(Msg::Changed);
         Ok(())
     }
