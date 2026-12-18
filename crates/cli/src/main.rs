@@ -97,7 +97,7 @@ fn view(p: &Payment) -> Value {
         "delivery_fee": money(p.delivery_fee), "adjustment": money(p.adjustment), "total": round2(p.total()).to_string(),
         "rate": p.rate, "rate_note": p.rate_note, "total_hkd": p.total_hkd(p.rate).map(|d| d.to_string()),
         "fallback_rate": p.rate_source == RateSource::Fallback, "note": p.note,
-        "missing_evidence": p.missing_evidence(), "problems": p.problems(today()).into_iter().chain(p.duplicate_evidence()).collect::<Vec<_>>(),
+        "missing_evidence": p.missing_evidence(), "problems": p.problems(today()).into_iter().chain(p.duplicate_evidence()).collect::<Vec<_>>(), "suggestions": p.suggestions(),
         "last_event": p.events.last(),
     })
 }
@@ -164,7 +164,7 @@ fn run(args: &[&str]) -> Result<Value> {
         ["check", f] => {
             let (p, problems, ev) = parse(&read(f)?)?;
             images(&[(EvidenceKind::Delivered, &ev.delivered), (EvidenceKind::Payment, &ev.payment), (EvidenceKind::Photo, &ev.photo)])?;
-            Ok(json!({"ready": problems.is_empty(), "problems": problems, "total": p.total().to_string(), "titles": p.products.iter().map(|x| &x.title).collect::<Vec<_>>(), "title_rule": TITLE_RULE}))
+            Ok(json!({"ready": problems.is_empty(), "problems": problems, "suggestions": p.suggestions(), "total": p.total().to_string(), "titles": p.products.iter().map(|x| &x.title).collect::<Vec<_>>(), "title_rule": TITLE_RULE}))
         }
         [cmd @ ("create" | "update"), rest @ ..] => {
             let (old, f, dup) = match (*cmd, rest) {

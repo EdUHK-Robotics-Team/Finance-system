@@ -72,6 +72,14 @@ impl App {
     }
 
     fn form(&mut self, ui: &mut Ui, p: &mut Payment, rate: &Option<RateInfo>) {
+        // 一笔申请就是一次付款，先说明这次付款是什么，再填细节。
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(strong(t!("这次付款的备注"), 16.0));
+                ui.label(muted(t!("一笔申请对应一次付款")));
+            });
+            ui.add(TextEdit::multiline(&mut p.note).hint_text(t!("推荐填写：买了什么、用在哪里")).margin(vec2(9.0, 7.0)).desired_rows(2).desired_width(f32::INFINITY));
+        });
         card(ui, |ui| {
             ui.label(strong(t!("交易信息"), 16.0));
             ui.horizontal_wrapped(|ui| {
@@ -107,7 +115,7 @@ impl App {
                 ui.horizontal(|ui| {
                     label(ui, t!("购买链接"));
                     let auto = pr.url.is_empty() && pr.skus.iter().all(|s| !s.url.is_empty());
-                    let r = ui.add(field(&mut pr.url).hint_text(if auto { t!("每个元器件已有立创商城链接") } else { t!("粘贴链接或整段分享口令") }).desired_width(f32::INFINITY));
+                    let r = ui.add(field(&mut pr.url).hint_text(if auto { t!("每个元器件已有立创商城链接") } else { t!("推荐填写：粘贴链接或整段分享口令；已下架可留空") }).desired_width(f32::INFINITY));
                     if r.changed() && !is_url(&pr.url) { if let Some(u) = extract_url(&pr.url) { pr.url = u; } }
                 });
                 ui.add_space(4.0);
@@ -158,7 +166,7 @@ impl App {
         });
 
         card(ui, |ui| {
-            ui.label(strong(t!("运费与备注"), 16.0));
+            ui.label(strong(t!("运费与优惠"), 16.0));
             ui.horizontal_wrapped(|ui| {
                 label(ui, t!("运费"));
                 let mut v = (!p.delivery_fee.is_zero()).then_some(p.delivery_fee);
@@ -169,13 +177,13 @@ impl App {
                 let mut v = (!p.adjustment.is_zero()).then_some(p.adjustment);
                 if decimal(ui, Id::new((&p.id, "adj")), &mut v, t!("减免填 -5"), 90.0) { p.adjustment = v.unwrap_or_default(); }
             });
-            ui.horizontal(|ui| { label(ui, t!("备注")); ui.add(TextEdit::multiline(&mut p.note).desired_rows(2).desired_width(f32::INFINITY)); });
         });
         if rate.as_ref().is_some_and(|r| r.rate.is_none()) { notice(ui, &tr(&rate.as_ref().unwrap().note), pal().red, pal().red_soft); }
     }
 
     fn readonly(&mut self, ui: &mut Ui, p: &Payment) {
         card(ui, |ui| {
+            if !p.note.is_empty() { ui.horizontal_wrapped(|ui| { ui.label(muted(t!("备注"))); ui.label(&p.note); }); }
             ui.horizontal_wrapped(|ui| {
                 for (k, v) in [(t!("平台"), lang::platform(p)), (t!("交易日期"), p.txn_date.to_string()), (t!("付款方式"), lang::pay(p)), (t!("申请人"), format!("{} ({})", p.owner_name, p.owner_abbr))] {
                     ui.label(muted(k));
@@ -183,7 +191,6 @@ impl App {
                     ui.add_space(14.0);
                 }
             });
-            if !p.note.is_empty() { ui.horizontal_wrapped(|ui| { ui.label(muted(t!("备注"))); ui.label(&p.note); }); }
         });
         card(ui, |ui| {
             ScrollArea::horizontal().id_salt("lines").show(ui, |ui| {
@@ -308,6 +315,7 @@ impl App {
                     for x in problems.iter().take(8) { ui.label(RichText::new(format!("· {}", tr(x))).size(12.5).color(pal().amber)); }
                     if problems.len() > 8 { ui.label(muted(t!("…以及另外 {} 项", problems.len() - 8))); }
                 }
+                for x in p.suggestions().iter().take(4) { ui.label(muted(format!("· {}", tr(x)))); }
                 if !buying && !missing.is_empty() { ui.label(muted(format!("{}：{}", if blocked { t!("还缺少凭证") } else { t!("可以先提交取得编号，之后再补凭证") }, missing.join("、")))); }
                 if p.status == Status::Draft && p.seq.is_none() {
                     if !self.confirm_delete { if ui.small_button(t!("删除草稿")).clicked() { self.confirm_delete = true; } }
