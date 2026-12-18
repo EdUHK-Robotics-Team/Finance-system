@@ -1,5 +1,6 @@
 use eframe::egui::{self, *};
-use finance_core::Status;
+pub use egui_phosphor::regular as icon;
+use finance_core::{Action, EvidenceKind, Status};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct Palette {
@@ -41,8 +42,10 @@ pub fn install(ctx: &Context) {
     let mut f = FontDefinitions::empty();
     f.font_data.insert("r".into(), FontData::from_static(include_bytes!("../assets/NotoSansSC-Regular.otf")).into());
     f.font_data.insert("b".into(), FontData::from_static(include_bytes!("../assets/NotoSansSC-Bold.otf")).into());
-    for fam in [FontFamily::Proportional, FontFamily::Monospace] { f.families.insert(fam, vec!["r".into()]); }
-    f.families.insert(bold(), vec!["b".into(), "r".into()]);
+    // 图标字体排在最后，只补中文字体没有的字符。
+    f.font_data.insert("icon".into(), egui_phosphor::Variant::Regular.font_data().into());
+    for fam in [FontFamily::Proportional, FontFamily::Monospace] { f.families.insert(fam, vec!["r".into(), "icon".into()]); }
+    f.families.insert(bold(), vec!["b".into(), "r".into(), "icon".into()]);
     ctx.set_fonts(f);
     // 系统没有提供偏好时用日间。
     ctx.options_mut(|o| o.fallback_theme = Theme::Light);
@@ -90,6 +93,43 @@ pub fn dialog() -> Frame { Frame::new().fill(pal().card).corner_radius(16).inner
 pub fn strong(s: impl Into<String>, size: f32) -> RichText { RichText::new(s).font(FontId::new(size, bold())).color(pal().ink) }
 pub fn muted(s: impl Into<String>) -> RichText { RichText::new(s).size(12.5).color(pal().muted) }
 
+/// 图标加文字。图标只辅助辨认，不能单独代替文字。
+pub fn with(icon: &str, text: impl std::fmt::Display) -> String { format!("{icon} {text}") }
+
+/// 卡片标题，前面带绿色图标。
+pub fn heading(ui: &mut Ui, icon: &str, text: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        ui.label(RichText::new(icon).size(18.0).color(pal().mint));
+        ui.label(strong(text, 16.0));
+    });
+}
+
+pub fn status_icon(s: Status) -> &'static str {
+    match s {
+        Status::Draft => icon::PENCIL_SIMPLE,
+        Status::Submitted => icon::HOURGLASS_MEDIUM,
+        Status::AwaitingEvidence => icon::CAMERA,
+        Status::Returned => icon::ARROW_U_UP_LEFT,
+        Status::FinalReview => icon::MAGNIFYING_GLASS,
+        Status::Approved => icon::CHECK_CIRCLE,
+        Status::Paid => icon::HAND_COINS,
+        Status::Rejected => icon::X_CIRCLE,
+    }
+}
+pub fn evidence_icon(k: EvidenceKind) -> &'static str {
+    match k { EvidenceKind::Delivered => icon::TRUCK, EvidenceKind::Payment => icon::RECEIPT, EvidenceKind::Photo => icon::CAMERA }
+}
+pub fn action_icon(a: Action) -> &'static str {
+    match a {
+        Action::Submit => icon::PAPER_PLANE_TILT,
+        Action::Withdraw | Action::Return => icon::ARROW_U_UP_LEFT,
+        Action::Approve => icon::CHECK,
+        Action::Reject => icon::X,
+        Action::MarkPaid => icon::HAND_COINS,
+    }
+}
+
 pub fn primary(ui: &mut Ui, text: &str) -> Response {
     ui.add(egui::Button::new(RichText::new(text).font(FontId::new(14.0, bold())).color(Color32::WHITE)).fill(pal().mint_fill).stroke(Stroke::NONE).min_size(vec2(0.0, 34.0)))
 }
@@ -97,8 +137,19 @@ pub fn danger(ui: &mut Ui, text: &str) -> Response {
     ui.add(egui::Button::new(RichText::new(text).color(pal().red)).fill(pal().red_soft).stroke(Stroke::NONE).min_size(vec2(0.0, 34.0)))
 }
 
+/// 按文字大小直接绘制：放进 Frame 会在列表行里被拉到整行高。
 pub fn chip(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) -> Response {
-    Frame::new().fill(bg).corner_radius(20).inner_margin(Margin::symmetric(10, 3)).show(ui, |ui| ui.add(Label::new(RichText::new(text).size(12.5).color(fg)).selectable(false))).response
+    let g = ui.painter().layout_no_wrap(text.into(), FontId::proportional(12.5), fg);
+    let (r, hit) = ui.allocate_exact_size(g.size() + vec2(20.0, 8.0), Sense::hover());
+    ui.painter().rect_filled(r, 20, bg);
+    ui.painter().galley(r.center() - g.size() * 0.5, g, fg);
+    hit.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
+    hit
+}
+
+pub fn status_chip(ui: &mut Ui, s: Status, text: &str) -> Response {
+    let (fg, bg) = status_colors(s);
+    chip(ui, &with(status_icon(s), text), fg, bg)
 }
 
 pub fn status_colors(s: Status) -> (Color32, Color32) {
@@ -114,7 +165,11 @@ pub fn status_colors(s: Status) -> (Color32, Color32) {
 pub fn notice(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
     Frame::new().fill(bg).corner_radius(10).inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(text).color(fg));
+        let mark = if fg == pal().red { icon::WARNING_CIRCLE } else if fg == pal().amber { icon::WARNING } else { return drop(ui.label(RichText::new(text).color(fg))) };
+        ui.horizontal_top(|ui| {
+            ui.label(RichText::new(mark).size(16.0).color(fg));
+            ui.add(Label::new(RichText::new(text).color(fg)).wrap());
+        });
     });
 }
 

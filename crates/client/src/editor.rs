@@ -32,10 +32,9 @@ impl App {
         let mut leave = false;
 
         ui.horizontal(|ui| {
-            if ui.button(t!("← 返回")).clicked() { leave = true; }
+            if ui.button(with(icon::ARROW_LEFT, t!("返回"))).clicked() { leave = true; }
             ui.label(strong(p.code().unwrap_or_else(|| t!("新{}", p.kind.show())), 22.0));
-            let (fg, bg) = status_colors(p.status);
-            chip(ui, &p.status.show(), fg, bg);
+            status_chip(ui, p.status, &p.status.show());
             if !mine { ui.label(muted(format!("{} · {}", p.owner_name, p.kind.show()))); }
         });
         ui.add_space(4.0);
@@ -75,13 +74,13 @@ impl App {
         // 一笔申请就是一次付款，先说明这次付款是什么，再填细节。
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(strong(t!("这次付款的备注"), 16.0));
+                heading(ui, icon::NOTE_PENCIL, t!("这次付款的备注"));
                 ui.label(muted(t!("一笔申请对应一次付款")));
             });
             ui.add(TextEdit::multiline(&mut p.note).hint_text(t!("推荐填写：买了什么、用在哪里")).margin(vec2(9.0, 7.0)).desired_rows(2).desired_width(f32::INFINITY));
         });
         card(ui, |ui| {
-            ui.label(strong(t!("交易信息"), 16.0));
+            heading(ui, icon::CREDIT_CARD, t!("交易信息"));
             // 停用的领域不再供选择；已选中的仍显示，以免看起来没有选。
             let cats: Vec<&Category> = self.categories.iter().filter(|c| !c.archived || p.category.as_deref() == Some(&c.id)).collect();
             if !cats.is_empty() {
@@ -116,8 +115,8 @@ impl App {
         for (i, pr) in p.products.iter_mut().enumerate() {
             card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(strong(t!("商品 {n}{}", i + 1), 16.0));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| if many && ui.small_button(t!("移除商品")).clicked() { remove = Some(i); });
+                    heading(ui, icon::PACKAGE, &t!("商品 {n}{}", i + 1));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| if many && ui.small_button(with(icon::TRASH, t!("移除商品"))).clicked() { remove = Some(i); });
                 });
                 ui.horizontal(|ui| { label(ui, "Title"); ui.add(field(&mut pr.title).hint_text(t!("商品页上的完整标题，逐字照抄")).desired_width(f32::INFINITY)); });
                 ui.horizontal(|ui| {
@@ -141,28 +140,29 @@ impl App {
                                     let w = ui.fonts(|f| f.layout_no_wrap(sp.value.clone(), FontId::proportional(14.0), pal().ink).size().x + 16.0).clamp(112.0, 260.0);
                                     ui.add(field(&mut sp.value).hint_text(hint).desired_width(w)).on_hover_text(if sp.name.is_empty() { t!("选型 {}", k + 1) } else { sp.name.clone() });
                                 }
-                                if s.specs.len() < 30 && ui.button(t!("＋ 选型")).clicked() { s.specs.push(Spec::default()); }
+                                if s.specs.len() < 30 && ui.button(with(icon::PLUS, t!("选型"))).clicked() { s.specs.push(Spec::default()); }
                             });
-                            ui.horizontal(|ui| {
-                                ui.add_space(58.0);
+                            // 窄窗口放不下时换行，不能撑宽左栏。
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.available_width() > 420.0 { ui.add_space(58.0); }
                                 ui.label(muted(t!("数量")));
                                 ui.add(DragValue::new(&mut s.qty).range(1..=1_000_000).speed(0.1));
                                 ui.label(muted(t!("单价")));
                                 decimal(ui, id.with("price"), &mut s.unit_price, "0.00", 90.0);
                                 ui.label(format!("= {} {}", p.currency.display_code(), money(s.amount())));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| if !single && ui.small_button(t!("移除")).clicked() { drop_sku = Some(j); });
+                                if !single && ui.small_button(with(icon::TRASH, t!("移除"))).clicked() { drop_sku = Some(j); }
                             });
                         });
                     });
                 }
                 if let Some(j) = drop_sku { pr.skus.remove(j); }
-                if ui.button(t!("＋ 同一链接下的另一个型号")).clicked() { pr.skus.push(Sku::default()); }
+                if ui.button(with(icon::PLUS, t!("同一链接下的另一个型号"))).clicked() { pr.skus.push(Sku::default()); }
             });
         }
         if let Some(i) = remove { p.products.remove(i); }
         ui.horizontal(|ui| {
-            if ui.button(t!("＋ 添加商品链接")).clicked() { p.products.push(Product::default()); }
-            if ui.button(t!("导入嘉立创 BOM")).clicked() {
+            if ui.button(with(icon::PLUS, t!("添加商品"))).clicked() { p.products.push(Product::default()); }
+            if ui.button(with(icon::FILE_ARROW_UP, t!("导入嘉立创 BOM"))).clicked() {
                 if let Some(f) = rfd::FileDialog::new().add_filter("BOM", &["xlsx", "xls", "csv", "tsv", "txt"]).pick_file() {
                     let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     match std::fs::read(&f).map_err(Into::into).and_then(|b| bom::parse(&name, &b)) {
@@ -174,7 +174,7 @@ impl App {
         });
 
         card(ui, |ui| {
-            ui.label(strong(t!("运费与优惠"), 16.0));
+            heading(ui, icon::TRUCK, t!("运费与优惠"));
             ui.horizontal_wrapped(|ui| {
                 label(ui, t!("运费"));
                 let mut v = (!p.delivery_fee.is_zero()).then_some(p.delivery_fee);
@@ -238,8 +238,9 @@ impl App {
 
     fn evidence_card(&mut self, ui: &mut Ui, p: &Payment, editable: bool) {
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(strong(t!("凭证"), 16.0));
+            // 说明较长，不换行会把左栏撑宽，小窗口下右侧的提交按钮就被挤出去。
+            ui.horizontal_wrapped(|ui| {
+                heading(ui, icon::IMAGES, t!("凭证"));
                 ui.label(muted(t!("三类各至少一张，齐全后才能进入最终审核。上传时自动压缩并移除照片定位信息。")));
             });
             ui.columns(3, |cols| for (ui, k) in cols.iter_mut().zip(EvidenceKind::ALL) {
@@ -248,16 +249,16 @@ impl App {
                 Frame::new().fill(pal().bg).stroke(Stroke::new(1.0_f32, if items.is_empty() { pal().line } else { pal().mint })).corner_radius(10).inner_margin(10).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.set_min_height(170.0);
-                    ui.label(strong(k.show(), 13.5));
+                    ui.label(strong(with(evidence_icon(*k), k.show()), 13.5));
                     for (id, uploaded) in &items {
                         self.thumb(ui, id, *uploaded);
                         ui.horizontal(|ui| {
                             if uploaded.is_none() { ui.label(muted(t!("待上传"))); }
-                            if editable && ui.small_button(t!("移除")).clicked() { self.send(Cmd::DeleteEvidence(id.clone())); }
+                            if editable && ui.small_button(with(icon::TRASH, t!("移除"))).clicked() { self.send(Cmd::DeleteEvidence(id.clone())); }
                         });
                     }
                     if items.is_empty() { ui.label(muted(t!("未上传"))); }
-                    if editable && items.len() < 6 && ui.button(if items.is_empty() { t!("选择图片") } else { t!("＋ 再加一张") }).clicked() {
+                    if editable && items.len() < 6 && ui.button(if items.is_empty() { with(icon::UPLOAD_SIMPLE, t!("选择图片")) } else { with(icon::PLUS, t!("再加一张")) }).clicked() {
                         if let Some(files) = rfd::FileDialog::new().add_filter(t!("图片"), &["jpg", "jpeg", "png", "webp", "bmp"]).pick_files() {
                             self.send(Cmd::AddEvidence { payment: p.id.clone(), kind: *k, files });
                         }
@@ -273,7 +274,7 @@ impl App {
         if self.reviewed.as_ref().is_none_or(|r| r.0 != p.id) { self.reviewed = Some((p.id.clone(), now)); return true; }
         if self.reviewed.as_ref().is_some_and(|r| r.1 == now) { return true; }
         notice(ui, t!("你打开之后，这笔申请的内容有更新。请重新核对金额、明细和凭证。"), pal().amber, pal().amber_soft);
-        if ui.button(t!("我已重新核对")).clicked() { self.reviewed = Some((p.id.clone(), now)); }
+        if ui.button(with(icon::CHECK, t!("我已重新核对"))).clicked() { self.reviewed = Some((p.id.clone(), now)); }
         false
     }
 
@@ -319,7 +320,10 @@ impl App {
             }
         });
 
-        card(ui, |ui| {
+        // 没有任何可做的操作时不画，免得留一张空白卡片。
+        let acts = editable || !p.evidence.is_empty() || matches!(p.status, Status::Submitted | Status::FinalReview)
+            || (self.is_finance() && (p.status == Status::Approved || (!mine && p.status == Status::AwaitingEvidence)));
+        if acts { card(ui, |ui| {
             ui.spacing_mut().button_padding.x = 14.0;
             if editable {
                 let mut problems = p.problems(today());
@@ -329,7 +333,7 @@ impl App {
                 let buying = p.kind == Kind::Purchase && !p.purchase_approved;
                 let text = if buying { t!("提交采购申请") } else if missing.is_empty() { t!("提交最终审核") } else { t!("提交报销") };
                 let blocked = !buying && p.status == Status::AwaitingEvidence && !missing.is_empty();
-                if ui.add_enabled_ui(problems.is_empty() && !blocked, |ui| primary(ui, text)).inner.clicked() {
+                if ui.add_enabled_ui(problems.is_empty() && !blocked, |ui| primary(ui, &with(action_icon(Action::Submit), text))).inner.clicked() {
                     self.send(Cmd::Action { id: p.id.clone(), action: Action::Submit, note: String::new(), seen: None });
                 }
                 if !problems.is_empty() {
@@ -340,15 +344,15 @@ impl App {
                 for x in p.suggestions().iter().take(4) { ui.label(muted(format!("· {}", tr(x)))); }
                 if !buying && !missing.is_empty() { ui.label(muted(format!("{}：{}", if blocked { t!("还缺少凭证") } else { t!("可以先提交取得编号，之后再补凭证") }, missing.join("、")))); }
                 if p.status == Status::Draft && p.seq.is_none() {
-                    if !self.confirm_delete { if ui.small_button(t!("删除草稿")).clicked() { self.confirm_delete = true; } }
+                    if !self.confirm_delete { if ui.small_button(with(icon::TRASH, t!("删除草稿"))).clicked() { self.confirm_delete = true; } }
                     else { ui.horizontal(|ui| {
-                        if danger(ui, t!("确认删除")).clicked() { self.send(Cmd::Delete(p.id.clone())); }
+                        if danger(ui, &with(icon::TRASH, t!("确认删除"))).clicked() { self.send(Cmd::Delete(p.id.clone())); }
                         if ui.button(t!("取消")).clicked() { self.confirm_delete = false; }
                     }); }
                 }
             } else if mine && matches!(p.status, Status::Submitted | Status::FinalReview) {
                 ui.label(muted(if self.is_finance() { t!("这是你自己的申请，可以直接审核，也可以撤回修改。") } else { t!("财务正在处理。需要更改时可先撤回。") }));
-                if ui.button(t!("撤回修改")).clicked() { self.send(Cmd::Action { id: p.id.clone(), action: Action::Withdraw, note: String::new(), seen: None }); }
+                if ui.button(with(action_icon(Action::Withdraw), t!("撤回修改"))).clicked() { self.send(Cmd::Action { id: p.id.clone(), action: Action::Withdraw, note: String::new(), seen: None }); }
             }
             if self.is_finance() && p.status != Status::Draft {
                 let reviewing = matches!(p.status, Status::Submitted | Status::FinalReview);
@@ -357,7 +361,7 @@ impl App {
                 // 终审要看过全部凭证；有一张没显示出来就不能通过。
                 let shown = p.status != Status::FinalReview || p.evidence.iter().all(|e| self.textures.contains_key(&e.sha256));
                 if reviewing && !shown { ui.label(RichText::new(t!("凭证图片全部显示后才能通过。")).size(12.5).color(pal().amber)); }
-                if reviewing && ui.add_enabled_ui(unchanged && shown, |ui| primary(ui, if p.status == Status::Submitted { t!("批准采购") } else { t!("审核通过") })).inner.clicked() {
+                if reviewing && ui.add_enabled_ui(unchanged && shown, |ui| primary(ui, &with(action_icon(Action::Approve), if p.status == Status::Submitted { t!("批准采购") } else { t!("审核通过") }))).inner.clicked() {
                     self.send(Cmd::Action { id: p.id.clone(), action: Action::Approve, note: self.note.clone(), seen: Some((p.version, p.seen())) });
                     self.note.clear();
                 }
@@ -365,23 +369,23 @@ impl App {
                     ui.add(TextEdit::multiline(&mut self.note).hint_text(t!("退回或拒绝时必须写明原因")).desired_rows(2).desired_width(f32::INFINITY));
                     ui.add_enabled_ui(!self.note.trim().is_empty(), |ui| ui.horizontal(|ui| {
                         for (a, show) in [(Action::Return, can_return), (Action::Reject, p.status != Status::Approved)] {
-                            let hit = show && if a == Action::Reject { danger(ui, &a.show()) } else { ui.button(a.show()) }.clicked();
+                            let hit = show && if a == Action::Reject { danger(ui, &with(action_icon(a), a.show())) } else { ui.button(with(action_icon(a), a.show())) }.clicked();
                             if hit { self.send(Cmd::Action { id: p.id.clone(), action: a, note: self.note.clone(), seen: Some((p.version, p.seen())) }); self.note.clear(); }
                         }
                     }));
                 }
             }
             // 放在下方，避免连续点击“审核通过”时误触。
-            if self.is_finance() && p.status == Status::Approved && ui.button(t!("标记为已报销…")).clicked() { self.ask_paid(std::slice::from_ref(p)); }
-            if !p.evidence.is_empty() && ui.button(t!("导出凭证 PDF")).clicked() {
+            if self.is_finance() && p.status == Status::Approved && ui.button(with(action_icon(Action::MarkPaid), t!("标记为已报销…"))).clicked() { self.ask_paid(std::slice::from_ref(p)); }
+            if !p.evidence.is_empty() && ui.button(with(icon::FILE_PDF, t!("导出凭证 PDF"))).clicked() {
                 let name = format!("{}.pdf", p.code().unwrap_or_else(|| "evidence".into()));
                 if let Some(to) = rfd::FileDialog::new().set_file_name(name).add_filter("PDF", &["pdf"]).save_file() { self.send(Cmd::Pdf { id: p.id.clone(), to }); }
             }
-        });
+        }); }
 
         if !p.events.is_empty() {
             card(ui, |ui| {
-                ui.label(strong(t!("记录"), 15.0));
+                heading(ui, icon::CLOCK_COUNTER_CLOCKWISE, t!("记录"));
                 for e in p.events.iter().rev() {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.label(RichText::new(tr_record(&e.text)).size(13.0));

@@ -67,7 +67,7 @@ impl App {
             });
             ui.end_row();
             ui.label(muted(t!("外观")));
-            ui.horizontal(|ui| for (v, s) in [(Look::System, t!("跟随系统")), (Look::Light, t!("日间")), (Look::Dark, t!("夜间"))] { ui.selectable_value(&mut self.prefs.look, v, s); });
+            ui.horizontal(|ui| for (v, s) in [(Look::System, with(icon::DESKTOP, t!("跟随系统"))), (Look::Light, with(icon::SUN, t!("日间"))), (Look::Dark, with(icon::MOON, t!("夜间")))] { ui.selectable_value(&mut self.prefs.look, v, s); });
             ui.end_row();
         });
         if (trad, look) != (self.prefs.trad, self.prefs.look) { let ctx = ui.ctx().clone(); self.save_prefs(&ctx); }
@@ -111,16 +111,24 @@ impl App {
         let r = Modal::new("new".into()).frame(dialog()).show(ctx, |ui| {
             ui.set_width(440.0);
             ui.label(strong(t!("新建"), 18.0));
-            for (i, (title, text)) in [
-                (t!("报销"), t!("已经买好并付款，申请把钱拿回来。")),
-                (t!("采购申请"), t!("还没有买，需要财务先批准。")),
-                (t!("让 AI 帮我填"), t!("把订单链接和截图交给你电脑上的 AI 填写。")),
+            for (i, (mark, title, text)) in [
+                (icon::RECEIPT, t!("报销"), t!("已经买好并付款，申请把钱拿回来。")),
+                (icon::SHOPPING_CART, t!("采购申请"), t!("还没有买，需要财务先批准。")),
+                (icon::SPARKLE, t!("让 AI 帮我填"), t!("把订单链接和截图交给你电脑上的 AI 填写。")),
             ].into_iter().enumerate() {
                 let r = Frame::new().fill(pal().bg).stroke(Stroke::new(1.0_f32, pal().line)).corner_radius(12).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.add(Label::new(strong(title, 15.0)).selectable(false));
-                    ui.add(Label::new(muted(text)).selectable(false));
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+                        ui.painter().rect_filled(r, 10, pal().mint_soft);
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, mark, FontId::proportional(22.0), pal().good);
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.add(Label::new(strong(title, 15.0)).selectable(false));
+                            ui.add(Label::new(muted(text)).selectable(false));
+                        });
+                    });
                 }).response.interact(Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                 if r.hovered() || r.has_focus() { ui.painter().rect_stroke(r.rect, 12, Stroke::new(1.5_f32, pal().mint), StrokeKind::Inside); }
                 if r.clicked() { pick = Some(i); }
@@ -168,8 +176,7 @@ impl App {
                         head(ui, t!("提交之后"));
                         ui.horizontal_wrapped(|ui| for (i, s) in [Status::AwaitingEvidence, Status::FinalReview, Status::Approved, Status::Paid].into_iter().enumerate() {
                             if i > 0 { ui.label(muted("→")); }
-                            let (fg, bg) = status_colors(s);
-                            chip(ui, &s.show(), fg, bg);
+                            status_chip(ui, s, &s.show());
                         });
                         ui.add_space(8.0);
                         step(ui, 1, t!("被退回时"), t!("打开申请就能看到财务写的原因，改好后重新提交。"));
@@ -203,9 +210,9 @@ impl App {
     pub fn settings_page(&mut self, ui: &mut Ui) {
         ui.label(strong(t!("软件设定"), 24.0));
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            card(ui, |ui| { ui.label(strong(t!("语言与外观"), 16.0)); self.appearance(ui); ui.label(muted(t!("只影响这台电脑。商品标题、姓名和备注始终按原文显示。"))); });
+            card(ui, |ui| { heading(ui, icon::TRANSLATE, t!("语言与外观")); self.appearance(ui); ui.label(muted(t!("只影响这台电脑。商品标题、姓名和备注始终按原文显示。"))); });
             card(ui, |ui| {
-                ui.label(strong(t!("账号"), 16.0));
+                heading(ui, icon::USER_CIRCLE, t!("账号"));
                 let m = self.me.clone();
                 Grid::new("account").num_columns(2).spacing(vec2(18.0, 8.0)).show(ui, |ui| {
                     if let Some(m) = &m {
@@ -218,13 +225,13 @@ impl App {
                         }
                     }
                 });
-                if danger(ui, t!("退出登录")).clicked() { self.confirm_logout = true; }
+                if danger(ui, &with(icon::SIGN_OUT, t!("退出登录"))).clicked() { self.confirm_logout = true; }
             });
             card(ui, |ui| {
-                ui.label(strong(t!("帮助"), 16.0));
+                heading(ui, icon::QUESTION, t!("帮助"));
                 ui.horizontal(|ui| {
-                    if ui.button(t!("重看新手引导")).clicked() { self.start_tour(); }
-                    if ui.button(t!("让 AI 帮我填")).clicked() { self.ai_help = true; }
+                    if ui.button(with(icon::BOOK_OPEN, t!("重看新手引导"))).clicked() { self.start_tour(); }
+                    if ui.button(with(icon::SPARKLE, t!("让 AI 帮我填"))).clicked() { self.ai_help = true; }
                 });
                 ui.label(muted(t!("版本 {}", env!("CARGO_PKG_VERSION"))));
             });
@@ -238,7 +245,7 @@ impl App {
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if finance {
                 card(ui, |ui| {
-                    ui.label(strong(t!("总预算"), 16.0));
+                    heading(ui, icon::WALLET, t!("总预算"));
                     let b = self.budget.clone();
                     match &b {
                         Some(b) => {
@@ -248,14 +255,14 @@ impl App {
                         None => { ui.label(t!("还没有设置。设置后，预算看板会显示可用预算。")); }
                     }
                     ui.horizontal(|ui| {
-                        if primary(ui, if b.is_some() { t!("修改预算") } else { t!("设置预算") }).clicked() { self.edit_budget(); }
-                        if ui.add(egui::Button::new(t!("查看预算看板")).min_size(vec2(0.0, 34.0))).clicked() { self.page = Page::Budget; }
+                        if primary(ui, &with(icon::PENCIL_SIMPLE, if b.is_some() { t!("修改预算") } else { t!("设置预算") })).clicked() { self.edit_budget(); }
+                        if ui.add(egui::Button::new(with(icon::CHART_PIE_SLICE, t!("查看预算看板"))).min_size(vec2(0.0, 34.0))).clicked() { self.page = Page::Budget; }
                     });
                 });
                 self.rates_cards(ui);
             }
             card(ui, |ui| {
-                ui.label(strong(t!("成员与权限"), 16.0));
+                heading(ui, icon::USERS_THREE, t!("成员与权限"));
                 ui.label(t!("添加成员、设定财务或管理员身份、修改姓名缩写，都在服务器的管理控制台进行。"));
                 ui.label(muted(if self.me.as_ref().is_some_and(|m| m.is_admin) { t!("控制台只能从服务器本机打开，步骤见项目文件 docs/部署与管理.md。") } else { t!("需要更改时，请联系管理员。") }));
             });
