@@ -5,6 +5,7 @@ mod net;
 mod settings;
 mod store;
 mod theme;
+mod tour;
 mod ui;
 
 use eframe::egui;

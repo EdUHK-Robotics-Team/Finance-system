@@ -1,5 +1,5 @@
 //! 单笔申请：填写、凭证、审核。
-use crate::{lang::{self, t, tr, tr_record, Show}, net::Cmd, theme::*, ui::{today, App, BomImport}};
+use crate::{lang::{self, t, tr, tr_record, Show}, net::Cmd, theme::*, tour::spot, ui::{today, App, BomImport}};
 use eframe::egui::{self, *};
 use finance_core::*;
 use rust_decimal::Decimal;
@@ -49,12 +49,12 @@ impl App {
                         if let Some(e) = p.events.last() { notice(ui, &format!("{}：{}", e.actor, tr_record(&e.text)), pal().amber, pal().amber_soft); }
                     }
                     if editable { self.form(ui, &mut p, &rate); } else { self.readonly(ui, &p); }
-                    self.evidence_card(ui, &p, editable);
+                    spot(ui, "evidence", |ui| self.evidence_card(ui, &p, editable));
                 });
             });
             ui.add_space(6.0);
             ui.allocate_ui_with_layout(vec2(side, h), Layout::top_down(Align::Min), |ui| {
-                ScrollArea::vertical().id_salt("side").auto_shrink(false).show(ui, |ui| self.summary(ui, &p, &rate, mine, editable));
+                ScrollArea::vertical().id_salt("side").auto_shrink(false).show(ui, |ui| spot(ui, "submit", |ui| self.summary(ui, &p, &rate, mine, editable)));
             });
         });
 
@@ -113,7 +113,7 @@ impl App {
         let many = p.products.len() > 1;
         let mut remove = None;
         for (i, pr) in p.products.iter_mut().enumerate() {
-            card(ui, |ui| {
+            spot(ui, if i == 0 { "product" } else { "" }, |ui| card(ui, |ui| {
                 ui.horizontal(|ui| {
                     heading(ui, icon::PACKAGE, &t!("商品 {n}{}", i + 1));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| if many && ui.small_button(with(icon::TRASH, t!("移除商品"))).clicked() { remove = Some(i); });
@@ -157,7 +157,7 @@ impl App {
                 }
                 if let Some(j) = drop_sku { pr.skus.remove(j); }
                 if ui.button(with(icon::PLUS, t!("同一链接下的另一个型号"))).clicked() { pr.skus.push(Sku::default()); }
-            });
+            }));
         }
         if let Some(i) = remove { p.products.remove(i); }
         ui.horizontal(|ui| {

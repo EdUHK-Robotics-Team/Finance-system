@@ -1,4 +1,4 @@
-use crate::{lang::{self, t, tr, tr_record, Show}, settings::Prefs, net::{self, Cmd, Msg, Worker}, store::Store, theme::*};
+use crate::{lang::{self, t, tr, tr_record, Show}, settings::Prefs, net::{self, Cmd, Msg, Worker}, store::Store, theme::*, tour::{spot_rect, Tour}};
 use chrono::NaiveDate;
 use eframe::egui::{self, *};
 use finance_core::*;
@@ -68,8 +68,8 @@ pub struct App {
     pub ai_help: bool,
     pub prefs: Prefs,
     pub new_open: bool,
-    /// 新手引导当前的步骤。
-    pub tour: Option<usize>,
+    /// 正在进行的新手引导。
+    pub tour: Option<Tour>,
     pub logo: Option<TextureHandle>,
     emblem: Option<TextureHandle>,
 }
@@ -132,6 +132,8 @@ impl App {
             Err(e) => { let m = t!("本地缓存读取失败：{e}"); drop(s); return self.toast(m, true); }
         }
         self.pending = s.pending().unwrap_or_default().into_iter().map(|p| (p.id, p.payment, p.kind)).collect();
+        // 引导里的示例不在缓存中，不能当成“已被删除”而关掉。
+        if self.tour.is_some() { return; }
         // 打开中的编辑内容以用户输入为准，只刷新服务器字段。
         if let Some(e) = &mut self.edit {
             match self.list.iter().find(|x| x.0.id == e.id) {
@@ -147,6 +149,8 @@ impl App {
     }
 
     pub fn save_edit(&mut self) {
+        // 引导里的示例绝不能写进缓存，否则会被上传。
+        if self.tour.is_some() { return; }
         let Some(e) = &self.edit else { return };
         let r = self.store.lock().unwrap().save_local(e);
         match r { Ok(()) => { self.reload(); self.soon(); } Err(e) => self.toast(t!("保存失败：{e}"), true) }
@@ -231,6 +235,7 @@ impl App {
                 Msg::Error(s) => { self.login = None; self.toast(s, true); }
                 Msg::SessionEnded(refused) => {
                     self.me = None;
+                    self.tour = None;
                     self.edit = None;
                     self.page = Page::Mine;
                     self.list.clear();
@@ -316,7 +321,9 @@ impl App {
                 });
             });
             ui.add_space(18.0);
-            if ui.add_sized([182.0, 38.0], egui::Button::new(strong(with(icon::PLUS, t!("新建")), 14.0).color(Color32::WHITE)).fill(pal().mint_fill).stroke(Stroke::NONE)).clicked() { self.new_open = true; }
+            let new = ui.add_sized([182.0, 38.0], egui::Button::new(strong(with(icon::PLUS, t!("新建")), 14.0).color(Color32::WHITE)).fill(pal().mint_fill).stroke(Stroke::NONE));
+            spot_rect(ui, "new", new.rect);
+            if new.clicked() { self.new_open = true; }
             ui.add_space(14.0);
             let todo = self.list.iter().filter(|(p, _)| matches!(p.status, Status::Submitted | Status::FinalReview)).count();
             let (finance, admin) = (self.is_finance(), self.me.as_ref().is_some_and(|m| m.is_admin));
@@ -335,7 +342,9 @@ impl App {
                     (None, n) if n > 0 => (icon::CLOUD_ARROW_UP, t!("{n} 项待上传"), warn),
                     _ => (if self.last_sync.is_some() { icon::CLOUD_CHECK } else { icon::ARROWS_CLOCKWISE }, self.last_sync.map(|t| t!("已同步 {}", t.format("%H:%M"))).unwrap_or(t!("正在连接…").into()), Color32::from_rgb(120, 220, 175)),
                 };
-                if ui.add(Label::new(RichText::new(with(mark, text)).size(12.0).color(c)).selectable(false).sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t!("点击立即同步")).clicked() { self.next_sync = Instant::now(); }
+                let sync = ui.add(Label::new(RichText::new(with(mark, text)).size(12.0).color(c)).selectable(false).sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t!("点击立即同步"));
+                spot_rect(ui, "sync", sync.rect);
+                if sync.clicked() { self.next_sync = Instant::now(); }
                 if let Some(m) = &self.me {
                     ui.label(RichText::new(&m.email).size(11.5).color(dim));
                     ui.label(strong(format!("{}  {}", m.name, m.abbr), 14.0).color(Color32::WHITE));
@@ -352,6 +361,7 @@ impl App {
     fn nav(&mut self, ui: &mut Ui, p: Page, icon: &str, label: &str, n: usize, current: &Page) {
         let on = p == *current;
         let (r, hit) = ui.allocate_exact_size(vec2(182.0, 36.0), Sense::click());
+        spot_rect(ui, match p { Page::Mine => "mine", Page::Review => "review", Page::Export => "export", Page::Team => "team", _ => "" }, r);
         if on || hit.hovered() { ui.painter().rect_filled(r, 8, if on { pal().side_on } else { Color32::from_white_alpha(10) }); }
         let color = if on { Color32::WHITE } else { Color32::from_white_alpha(185) };
         ui.painter().text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, icon, FontId::proportional(18.0), color);
@@ -769,6 +779,7 @@ impl eframe::App for App {
             self.login_screen(ctx);
             return self.overlays(ctx);
         }
+        self.tour_scene(ctx);
         self.sidebar(ctx);
         if let Some(v) = self.outdated.clone() {
             TopBottomPanel::top("outdated").show_separator_line(false).frame(Frame::new().fill(pal().red_soft).inner_margin(Margin::symmetric(26, 10))).show(ctx, |ui| {

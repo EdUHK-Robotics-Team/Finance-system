@@ -1,5 +1,5 @@
 //! 欢迎页、新手引导、软件设定与团队设定。
-use crate::{lang::{self, t, Show}, theme::*, ui::{App, Page}};
+use crate::{lang::{self, t}, theme::*, ui::{App, Page}};
 use eframe::egui::{self, *};
 use finance_core::*;
 use rust_decimal::Decimal;
@@ -137,74 +137,6 @@ impl App {
         });
         if pick.is_some() || r.inner || r.should_close() { self.new_open = false; }
         match pick { Some(0) => self.create(Kind::Reimburse), Some(1) => self.create(Kind::Purchase), Some(_) => self.ai_help = true, None => {} }
-    }
-
-    pub fn start_tour(&mut self) { self.tour = Some(0); }
-
-    pub fn tour_dialog(&mut self, ctx: &Context) {
-        let Some(at) = self.tour else { return };
-        let total = if self.is_finance() { 5 } else { 4 };
-        let (mut next, mut back, mut end) = (false, false, false);
-        Modal::new("tour".into()).frame(dialog()).show(ctx, |ui| {
-            ui.set_width(540.0);
-            ui.label(muted(t!("新手引导 {} / {total}", at + 1)));
-            // 高度固定，按钮不会随内容跳动。
-            ui.allocate_ui_with_layout(vec2(540.0, 330.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_min_height(330.0);
-                let head = |ui: &mut Ui, s: &str| { ui.label(strong(s, 20.0)); ui.add_space(8.0); };
-                match at {
-                    0 => {
-                        head(ui, t!("从左上角的“新建”开始"));
-                        step(ui, 1, t!("已经买了：选“报销”"), t!("填好商品和付款信息，补齐凭证后交给财务审核。"));
-                        step(ui, 2, t!("还没买：选“采购申请”"), t!("先提交给财务批准，批准后再购买，并回来补凭证。"));
-                        step(ui, 3, t!("想省时间：选“让 AI 帮我填”"), t!("复制提示词，发给能在你电脑上运行命令的 AI。提交前仍要你自己核对。"));
-                        ui.label(muted(t!("一次付款建一笔。一次付款买了几件商品，就放在同一笔里。")));
-                    }
-                    1 => {
-                        head(ui, t!("填写时最容易出错的地方"));
-                        step(ui, 1, t!("Title 要写商品页上的完整标题"), t!("逐字照抄，不要缩写或概括，末尾是“…”的标题不能提交。"));
-                        step(ui, 2, t!("规格分开填"), t!("每个型号至少填 1 项选型，例如 M3、10mm、杯头。"));
-                        step(ui, 3, t!("运费单独填"), t!("不要摊进单价。优惠券和满减填在“优惠 / 调整”，用负数。"));
-                        step(ui, 4, t!("合计要等于实付金额"), t!("对照付款截图检查右侧的合计。"));
-                    }
-                    2 => {
-                        head(ui, t!("准备三类凭证"));
-                        for (i, (k, s)) in EvidenceKind::ALL.iter().zip([t!("平台页面要能看到“已签收”或“已送达”。"), t!("微信、支付宝或银行的付款记录，金额要看得清。"), t!("收到的实物，多件商品尽量拍在一起。")]).enumerate() { step(ui, i + 1, &k.show(), s); }
-                        ui.label(muted(t!("货还没到也可以先提交取得编号，到货后再补。同一张图片不能当两类凭证。")));
-                    }
-                    3 => {
-                        head(ui, t!("提交之后"));
-                        ui.horizontal_wrapped(|ui| for (i, s) in [Status::AwaitingEvidence, Status::FinalReview, Status::Approved, Status::Paid].into_iter().enumerate() {
-                            if i > 0 { ui.label(muted("→")); }
-                            status_chip(ui, s, &s.show());
-                        });
-                        ui.add_space(8.0);
-                        step(ui, 1, t!("被退回时"), t!("打开申请就能看到财务写的原因，改好后重新提交。"));
-                        step(ui, 2, t!("汇率自动计算"), t!("按交易当天的汇丰汇率换算成港币。取不到汇率时人民币暂用 1.13，并显示提醒。"));
-                        step(ui, 3, t!("没有网络也能填"), t!("草稿保存在本机，恢复连接后自动上传。左下角可以看到同步状态。"));
-                    }
-                    _ => {
-                        head(ui, t!("财务成员还可以"));
-                        step(ui, 1, t!("审核"), t!("通过、退回或拒绝申请，包括自己的。退回和拒绝要写明原因。"));
-                        step(ui, 2, t!("导出报账"), t!("勾选已通过的申请，一次导出 Excel、FO 表格和凭证 PDF。"));
-                        step(ui, 3, t!("标记为已报销"), t!("钱到账后再标记，标记后不能撤销。"));
-                        step(ui, 4, t!("预算看板与团队设定"), t!("在“团队设定”里填写总预算、补录汇率，看板会自动计算可用预算。"));
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                let plain = |ui: &mut Ui, s: &str| ui.add(egui::Button::new(s).min_size(vec2(0.0, 34.0))).clicked();
-                if at + 1 < total { end = ui.add(egui::Button::new(muted(t!("跳过"))).fill(Color32::TRANSPARENT).stroke(Stroke::NONE).min_size(vec2(0.0, 34.0))).clicked(); }
-                // “下一步”固定在右下角，连续点击不会误触“上一步”。
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    next = primary(ui, if at + 1 == total { t!("完成") } else { t!("下一步") }).clicked();
-                    if at > 0 { back = plain(ui, t!("上一步")); }
-                });
-            });
-        });
-        end |= ctx.input(|i| i.key_pressed(Key::Escape)) || (next && at + 1 == total);
-        self.tour = if end { None } else if next { Some(at + 1) } else if back { Some(at - 1) } else { Some(at) };
-        if end && !self.prefs.toured { self.prefs.toured = true; self.save_prefs(ctx); }
     }
 
     pub fn settings_page(&mut self, ui: &mut Ui) {
