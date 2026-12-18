@@ -5,6 +5,8 @@ umask 022
 cd "$(dirname "$0")/.."
 export MACOSX_DEPLOYMENT_TARGET=11.0
 VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+# 系统要求这里只有数字，预发布后缀要去掉。
+NUM=${VER%%-*}
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 for T in aarch64-apple-darwin x86_64-apple-darwin; do cargo build --release --locked -p finance-client -p finance-cli --target $T; done
 A="dist/EdUHK Robotics Finance.app"
@@ -24,8 +26,8 @@ cat > "$A/Contents/Info.plist" <<X
 <key>CFBundleExecutable</key><string>eduhk-finance</string>
 <key>CFBundleIconFile</key><string>icon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>$VER</string>
-<key>CFBundleVersion</key><string>$VER</string>
+<key>CFBundleShortVersionString</key><string>$NUM</string>
+<key>CFBundleVersion</key><string>$NUM</string>
 <key>LSMinimumSystemVersion</key><string>11.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
