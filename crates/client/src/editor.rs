@@ -72,6 +72,14 @@ impl App {
     }
 
     fn form(&mut self, ui: &mut Ui, p: &mut Payment, rate: &Option<RateInfo>) {
+        // 一笔申请就是一次付款，先说明这次付款是什么，再填细节。
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(strong(t!("这次付款的备注"), 16.0));
+                ui.label(muted(t!("一笔申请对应一次付款")));
+            });
+            ui.add(TextEdit::multiline(&mut p.note).hint_text(t!("推荐填写：买了什么、用在哪里")).margin(vec2(9.0, 7.0)).desired_rows(2).desired_width(f32::INFINITY));
+        });
         card(ui, |ui| {
             ui.label(strong(t!("交易信息"), 16.0));
             ui.horizontal_wrapped(|ui| {
@@ -158,7 +166,7 @@ impl App {
         });
 
         card(ui, |ui| {
-            ui.label(strong(t!("运费与备注"), 16.0));
+            ui.label(strong(t!("运费与优惠"), 16.0));
             ui.horizontal_wrapped(|ui| {
                 label(ui, t!("运费"));
                 let mut v = (!p.delivery_fee.is_zero()).then_some(p.delivery_fee);
@@ -169,13 +177,13 @@ impl App {
                 let mut v = (!p.adjustment.is_zero()).then_some(p.adjustment);
                 if decimal(ui, Id::new((&p.id, "adj")), &mut v, t!("减免填 -5"), 90.0) { p.adjustment = v.unwrap_or_default(); }
             });
-            ui.horizontal(|ui| { label(ui, t!("备注")); ui.add(TextEdit::multiline(&mut p.note).desired_rows(2).desired_width(f32::INFINITY)); });
         });
         if rate.as_ref().is_some_and(|r| r.rate.is_none()) { notice(ui, &tr(&rate.as_ref().unwrap().note), pal().red, pal().red_soft); }
     }
 
     fn readonly(&mut self, ui: &mut Ui, p: &Payment) {
         card(ui, |ui| {
+            if !p.note.is_empty() { ui.horizontal_wrapped(|ui| { ui.label(muted(t!("备注"))); ui.label(&p.note); }); }
             ui.horizontal_wrapped(|ui| {
                 for (k, v) in [(t!("平台"), lang::platform(p)), (t!("交易日期"), p.txn_date.to_string()), (t!("付款方式"), lang::pay(p)), (t!("申请人"), format!("{} ({})", p.owner_name, p.owner_abbr))] {
                     ui.label(muted(k));
@@ -183,7 +191,6 @@ impl App {
                     ui.add_space(14.0);
                 }
             });
-            if !p.note.is_empty() { ui.horizontal_wrapped(|ui| { ui.label(muted(t!("备注"))); ui.label(&p.note); }); }
         });
         card(ui, |ui| {
             ScrollArea::horizontal().id_salt("lines").show(ui, |ui| {

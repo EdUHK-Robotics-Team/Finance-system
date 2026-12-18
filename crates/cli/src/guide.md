@@ -49,6 +49,7 @@
 | 字段 | 说明 |
 | --- | --- |
 | `kind` | `reimburse` 或 `purchase` |
+| `note` | 这次付款的备注，推荐填写：买了什么、用在哪里。先问队员，不要自己编 |
 | `platform` | `PDD` 拼多多、`TB` 淘宝、`JD` 京东、`TM` 天猫、`LC` 立创商城 / JLCPCB、`OT` 其他（须填 `platform_other`） |
 | `date` | 付款日期 YYYY-MM-DD，汇率按这一天计算 |
 | `currency` | `CNY` `HKD` `USD` `EUR` `GBP` `JPY` |

@@ -1,5 +1,6 @@
 {
   "kind": "reimburse",
+  "note": "",
   "platform": "TB",
   "date": "2026-12-17",
   "currency": "CNY",
@@ -7,7 +8,6 @@
   "expected_total": "20.50",
   "delivery_fee": "8.00",
   "adjustment": "0",
-  "note": "",
   "products": [
     {
       "title": "304不锈钢内六角螺丝钉圆柱头杯头螺栓加长螺杆m2m3m4m5m6m8【包邮】",
