@@ -22,8 +22,11 @@ Start-Sleep 2
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
-[System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-$bmp.Save("$out\setup.png")
+# 截图只供人工查看，截不到不算安装包有问题
+try {
+    [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+    $bmp.Save("$out\setup.png")
+} catch { Write-Warning "没有截到图：$_" }
 Stop-Process $ui -Force
 Check ($title -like "安装 EdUHK*") "安装界面没有出现，窗口标题是“$title”"
 
