@@ -33,3 +33,10 @@ egui-phosphor = "0.9"
 
 [build-dependencies]
 winresource = "0.1"
+cc = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ring = "0.17"
+zeroize = "1"
+tempfile = "3"
+libc = "0.2"

@@ -1367,6 +1367,7 @@ version = "0.3.0-rc.2"
 dependencies = [
  "anyhow",
  "base64",
+ "cc",
  "chrono",
  "eframe",
  "egui-phosphor",
@@ -1376,18 +1377,22 @@ dependencies = [
  "finance-i18n-macro",
  "finance-secret",
  "image",
+ "libc",
  "open",
  "rand 0.9.5",
  "rfd",
+ "ring",
  "rusqlite",
  "rust_decimal",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sys-locale",
+ "tempfile",
  "ureq",
  "uuid",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]
@@ -1425,6 +1430,7 @@ version = "0.3.0-rc.2"
 dependencies = [
  "dirs",
  "keyring",
+ "tempfile",
 ]
 
 [[package]]

@@ -69,7 +69,7 @@
       <Property Id="DefaultUIFont" Value="Normal" />
       <Property Id="ErrorDialog" Value="FinErrorDlg" />
       <!-- 署名由团队指定，与客户端 setup.rs 的 CREDIT 一致。 -->
-      <Property Id="Credit" Value="by EdUHK Robotics Team Steven Zhang Yancheng, DEC 2027" />
+      <Property Id="Credit" Value="by EdUHK Robotics Team Steven Zhang Yancheng, DEC 2026" />
 
       <Dialog Id="FinSetupDlg" Width="370" Height="270" Title="安装 [ProductName]" TrackDiskSpace="yes">
         <Control Id="Install" Type="PushButton" ElevationShield="yes" X="232" Y="234" Width="60" Height="18" Default="yes" Text="安装">

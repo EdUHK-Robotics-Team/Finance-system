@@ -5,6 +5,19 @@ use finance_secret::place::{self, DB};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "macos")]
+pub mod archive;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Outstanding {
+    pub drafts: usize,
+    pub images: usize,
+}
+
+impl Outstanding {
+    pub fn total(self) -> usize { self.drafts + self.images }
+}
+
 pub struct Store {
     c: Connection,
     dir: PathBuf,
@@ -37,9 +50,55 @@ fn erase(dir: &Path) -> bool {
     gone
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+pub fn usage(dir: &Path) -> Result<u64> {
+    use std::fs;
+    use crate::lang::t;
+    let mut bytes = fs::metadata(dir.join(DB))?.len();
+    for f in ["cache.db-wal", "cache.db-shm", "cache.db-journal"] {
+        match fs::symlink_metadata(dir.join(f)) {
+            Ok(m) if m.is_file() => bytes += m.len(),
+            Ok(_) => anyhow::bail!("{}", t!("资料日志文件无效")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(bytes)
+}
+
 impl Store {
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn existing(dir: &Path) -> Result<Self> {
+        let path = dir.join(DB);
+        anyhow::ensure!(path.is_file() && !path.is_symlink(), "请选择原来的资料文件夹");
+        let c = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        // 先查验，避免误把空文件或其他应用的数据库初始化为财务资料。
+        c.prepare("SELECT key,value FROM kv LIMIT 0")?;
+        c.prepare("SELECT id,json,dirty FROM payments LIMIT 0")?;
+        let ok: String = c.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        anyhow::ensure!(ok == "ok", "本机资料未通过完整性检查");
+        Self::initialize(&path, c)
+    }
+
+    pub fn reserve(dir: &Path) -> Result<()> {
+        for sidecar in ["cache.db-wal", "cache.db-shm", "cache.db-journal"] {
+            anyhow::ensure!(!dir.join(sidecar).try_exists()? && !dir.join(sidecar).is_symlink(), "目标位置已有资料日志，请选择空文件夹");
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        drop(options.open(dir.join(DB))?);
+        Ok(())
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
-        let mut c = Connection::open(path)?;
+        Self::initialize(path, Connection::open(path)?)
+    }
+
+    fn initialize(path: &Path, mut c: Connection) -> Result<Self> {
+        let from: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        anyhow::ensure!(from <= VERSION, "本机数据来自更新版本的客户端，请安装最新版。为保护未上传的草稿，没有打开它");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -56,9 +115,6 @@ impl Store {
             CREATE TABLE IF NOT EXISTS stash_payments(account TEXT NOT NULL, id TEXT NOT NULL, json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS stash_pending(account TEXT NOT NULL, id TEXT NOT NULL, payment TEXT NOT NULL, kind TEXT NOT NULL, jpeg BLOB NOT NULL);")?;
         // 0.1.0 没有记录版本，它的表结构就是上面的版本 1。
-        let from: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        // 不能清空重来：里面可能有还没上传的草稿和图片。
-        anyhow::ensure!(from <= VERSION, "本机数据来自更新版本的客户端，请安装最新版。为保护未上传的草稿，没有打开它");
         if from < VERSION {
             let tx = c.transaction()?;
             for m in MIGRATIONS.iter().skip((from.max(1) - 1) as usize) { tx.execute_batch(m)?; }
@@ -78,6 +134,14 @@ impl Store {
         else if s.get("me").is_some() { s.token = finance_secret::get(&s.dir); s.keychain = s.token.is_some(); }
         Ok(s)
     }
+    // 在同一个读快照里检查全部账号。读取失败必须阻止清除。
+    pub fn outstanding(&self) -> Result<Outstanding> {
+        Ok(self.c.query_row("SELECT
+            (SELECT count(*) FROM payments WHERE dirty)+(SELECT count(*) FROM stash_payments),
+            (SELECT count(*) FROM pending)+(SELECT count(*) FROM stash_pending)",
+            [], |r| Ok(Outstanding { drafts: r.get(0)?, images: r.get(1)? }))?)
+    }
+
     pub fn token(&self) -> Option<String> { self.token.clone() }
     pub fn dir(&self) -> &Path { &self.dir }
     /// 搬家或清除前必须是唯一的使用者：另一个窗口会继续写旧文件，那些草稿就丢了。
@@ -89,27 +153,58 @@ impl Store {
     }
     /// 把全部资料搬到新文件夹。先复制并核对，记住新位置（commit）之后才删旧的；中途失败时旧位置照常可用。
     /// 返回没能删掉的旧文件夹。
-    pub fn relocate(&mut self, to: &Path, commit: impl FnOnce() -> Result<()>) -> Result<Option<PathBuf>> {
+    pub fn relocate(&mut self, to: &Path, commit: impl FnOnce(&Store) -> Result<()>) -> Result<Option<PathBuf>> {
+        let source = self.dir.canonicalize()?;
+        anyhow::ensure!(self.dir.join(DB).is_file() && !self.dir.join(DB).is_symlink(), "原资料目录不可用");
+        let target = if to.try_exists()? { to.canonicalize()? } else {
+            to.parent().context("目标位置无效")?.canonicalize()?.join(to.file_name().context("目标位置无效")?)
+        };
+        anyhow::ensure!(!target.starts_with(&source) && !source.starts_with(&target), "原位置和目标位置不能互相包含");
+        anyhow::ensure!(!place::looks_synced(&target) && !place::looks_synced(to), "不能放在云盘里");
+        #[cfg(target_os = "macos")]
+        archive::check_space(to, usage(&self.dir)?)?;
         let file = to.join(DB);
-        anyhow::ensure!(!file.exists(), "那里已经有一份财务系统的资料，请选择别的位置");
+        anyhow::ensure!(!file.try_exists()? && !file.is_symlink(), "那里已经有一份财务系统的资料，请选择别的位置");
+        self.alone()?;
         let fresh = !to.exists();
-        let r = self.alone().and_then(|()| self.copy_to(to, &file)).and_then(|new| { commit()?; Ok(new) });
+        let mut owned = false;
+        let r = (|| -> Result<Self> {
+            place::create(to)?;
+            Self::reserve(to)?;
+            owned = true;
+            // 两个副本都带有进度记录，断电后以位置记录为准，禁止自动删除另一份。
+            #[cfg(any(windows, target_os = "macos"))]
+            self.set("move_in_progress", &format!("{} → {}", self.dir.display(), to.display()))?;
+            let new = self.copy_to(&file)?;
+            commit(&new)?;
+            Ok(new)
+        })();
         match r {
             Ok(new) => {
                 let old = std::mem::replace(self, new);
                 let dir = old.dir.clone();
                 drop(old);
-                Ok((!erase(&dir)).then_some(dir))
+                let left = (!erase(&dir)).then_some(dir);
+                #[cfg(any(windows, target_os = "macos"))]
+                let _ = self.finish_move();
+                Ok(left)
             }
             Err(e) => {
-                if fresh { erase(to); } else { remove_db(to); }
+                #[cfg(any(windows, target_os = "macos"))]
+                let _ = self.finish_move();
+                if owned { finance_secret::delete(to); remove_db(to); }
+                if fresh { let _ = std::fs::remove_dir(to); }
                 let _ = self.c.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()));
                 Err(e)
             }
         }
     }
-    fn copy_to(&self, to: &Path, file: &Path) -> Result<Store> {
-        place::create(to)?;
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn finish_move(&self) -> Result<()> {
+        self.c.execute("DELETE FROM kv WHERE key='move_in_progress'", [])?;
+        Ok(())
+    }
+    fn copy_to(&self, file: &Path) -> Result<Store> {
         self.c.execute("VACUUM INTO ?1", [file.to_str().context("文件夹名称含有无法识别的字符")?])?;
         let mut new = Store::open(file)?;
         let count = |c: &Connection| -> rusqlite::Result<Vec<i64>> {
@@ -117,12 +212,21 @@ impl Store {
         };
         let sound: String = new.c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         anyhow::ensure!(sound == "ok" && count(&self.c)? == count(&new.c)?, "复制后的资料不完整，没有更改位置");
-        if let Some(t) = &self.token { new.set_token(t)?; }
+        if let Some(t) = &self.token {
+            new.set_token(t)?;
+            anyhow::ensure!(!self.keychain || new.keychain, "无法在钥匙串中保存新位置的登录信息，已取消迁移");
+        } else if self.get("me").is_some() {
+            anyhow::bail!("未能读取原来的登录信息，请重新登录后迁移");
+        }
+        new.c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        std::fs::OpenOptions::new().write(true).open(file)?.sync_all()?;
         Ok(new)
     }
     /// 删除这台电脑上的全部资料，包括钥匙串里的令牌。之后程序必须退出。返回没能删掉的文件夹。
-    pub fn destroy(&mut self) -> Result<Option<PathBuf>> {
+    pub fn destroy(&mut self, expected: Outstanding) -> Result<Option<PathBuf>> {
         self.alone()?;
+        anyhow::ensure!(self.outstanding()? == expected, "待上传的数量变了，请重新确认");
+        anyhow::ensure!(self.dir.join(DB).is_file(), "找不到原来的资料，已停止清除");
         self.c = Connection::open_in_memory()?;
         self.token = None;
         Ok((!erase(&self.dir)).then(|| self.dir.clone()))
@@ -142,25 +246,53 @@ impl Store {
         self.c.execute("DELETE FROM kv WHERE key='token'", [])?;
         Ok(())
     }
+    #[cfg(target_os = "macos")]
+    pub fn needs_review(&self) -> Result<bool> {
+        Ok(self.c.query_row("SELECT EXISTS(SELECT 1 FROM kv WHERE key='review:'||(SELECT value FROM kv WHERE key='account'))", [], |r| r.get(0))?)
+    }
+    #[cfg(target_os = "macos")]
+    pub fn allow_upload(&self, review: &archive::Review) -> Result<()> {
+        let tx = self.c.unchecked_transaction()?;
+        anyhow::ensure!(self.needs_review()? && self.get("account").as_ref() == Some(&review.account), "请重新核对原账号");
+        // 只有经本人确认且本机内容仍未变化的项目才能从队列移出。
+        for remote in &review.matched {
+            if self.payment(&remote.id)?.is_some_and(|(p, dirty)| dirty && archive::identical(&p, remote)) {
+                self.write(remote, false)?;
+            }
+        }
+        for (id, digest) in &review.images {
+            if let Some(bytes) = tx.query_row("SELECT jpeg FROM pending WHERE id=?1", [id], |r| r.get::<_,Vec<u8>>(0)).optional()? {
+                if sha256(&bytes) == *digest { self.put_blob(&bytes)?; self.drop_pending(id)?; }
+            }
+        }
+        self.c.execute("DELETE FROM kv WHERE key='review:'||(SELECT value FROM kv WHERE key='account')", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// 登录成功。同一账号保留全部本地内容；换账号则先收好原账号未上传的内容，互相看不到。
     pub fn sign_in(&mut self, server: &str, me: &User, token: &str) -> Result<()> {
+        if let Some(origin) = self.c.query_row("SELECT value FROM kv WHERE key='restore_server'", [], |r| r.get::<_,String>(0)).optional()? {
+            anyhow::ensure!(origin == server, "恢复的资料只能登录原来的服务器");
+        }
         let account = me.email.to_lowercase();
         // 没有账号记录时宁可保留内容归当前登录者，也不删除。
-        if let Some(before) = self.get("account").filter(|b| *b != account) {
+        let before = self.c.query_row("SELECT value FROM kv WHERE key='account'", [], |r| r.get::<_,String>(0)).optional()?;
+        if before.as_deref() != Some(&account) {
             let tx = self.c.unchecked_transaction()?;
-            {
-                let b = &before;
-                tx.execute("INSERT INTO stash_payments SELECT ?1,id,json FROM payments WHERE dirty", [b])?;
+            if let Some(b) = before {
+                tx.execute("INSERT INTO stash_payments SELECT ?1,id,json FROM payments WHERE dirty", [&b])?;
                 tx.execute("INSERT INTO stash_pending SELECT ?1,id,payment,kind,jpeg FROM pending ORDER BY rowid", [b])?;
+                tx.execute_batch("DELETE FROM payments; DELETE FROM pending; DELETE FROM blobs; DELETE FROM sent; DELETE FROM kv WHERE key NOT IN ('server','prefs','token','restore_server','last_backup','previous_location') AND key NOT LIKE 'review:%';")?;
             }
-            tx.execute_batch("DELETE FROM payments; DELETE FROM pending; DELETE FROM blobs; DELETE FROM sent; DELETE FROM kv WHERE key NOT IN ('server','prefs','token');")?;
+            // 恢复后还没有当前账号，第一位登录者同样要取回自己的暂存内容。
             tx.execute("INSERT INTO payments SELECT id,json,1 FROM stash_payments WHERE account=?1", [&account])?;
             tx.execute("INSERT INTO pending SELECT id,payment,kind,jpeg FROM stash_pending WHERE account=?1 ORDER BY rowid", [&account])?;
             tx.execute("DELETE FROM stash_payments WHERE account=?1", [&account])?;
             tx.execute("DELETE FROM stash_pending WHERE account=?1", [&account])?;
+            self.set("account", &account)?;
             tx.commit()?;
         }
-        self.set("account", &account)?;
         self.set("server", server)?;
         self.set("me", &serde_json::to_string(me)?)?;
         self.set_token(token)
@@ -168,7 +300,7 @@ impl Store {
     /// 服务器拒绝了登录（过期、停用或移出名单）：删除已下载的数据，只留本人尚未上传的内容。
     pub fn revoke(&mut self) -> Result<()> {
         self.clear_token()?;
-        self.c.execute_batch("DELETE FROM payments WHERE NOT dirty; DELETE FROM blobs; DELETE FROM kv WHERE key NOT IN ('server','prefs','account');")?;
+        self.c.execute_batch("DELETE FROM payments WHERE NOT dirty; DELETE FROM blobs; DELETE FROM kv WHERE key NOT IN ('server','prefs','account','restore_server','last_backup','previous_location') AND key NOT LIKE 'review:%';")?;
         Ok(())
     }
     pub fn note_sent(&self, p: &Payment) -> Result<()> {
@@ -198,7 +330,7 @@ impl Store {
     /// 主动退出登录：清除本账号的全部业务数据，只保留服务器地址和本机偏好。
     pub fn wipe(&mut self) -> Result<()> {
         self.clear_token()?;
-        self.c.execute_batch("DELETE FROM sent; DELETE FROM payments; DELETE FROM pending; DELETE FROM blobs; DELETE FROM kv WHERE key NOT IN ('server','prefs');")?;
+        self.c.execute_batch("DELETE FROM sent; DELETE FROM payments; DELETE FROM pending; DELETE FROM blobs; DELETE FROM kv WHERE key NOT IN ('server','prefs','restore_server','last_backup','previous_location') AND key NOT LIKE 'review:%';")?;
         Ok(())
     }
     pub fn payments(&self) -> Result<Vec<(Payment, bool)>> {
@@ -255,9 +387,12 @@ impl Store {
             p.owner_id = old.owner_id;
             p.owner_name = old.owner_name;
             p.owner_abbr = old.owner_abbr;
+            let tx = self.c.unchecked_transaction()?;
             self.write(&p, true)?;
             self.forget_sent(id)?;
-            self.c.execute("DELETE FROM payments WHERE id=?1", [id])?;
+            tx.execute("UPDATE pending SET payment=?1 WHERE payment=?2", params![p.id, id])?;
+            tx.execute("DELETE FROM payments WHERE id=?1", [id])?;
+            tx.commit()?;
         }
         Ok(())
     }
@@ -266,10 +401,17 @@ impl Store {
         self.c.execute("DELETE FROM pending WHERE payment=?1", [id])?;
         Ok(())
     }
+    /// 远端删除不能连带删除尚未上传的本机内容。
+    pub fn remove_synced(&self, id: &str) -> Result<()> {
+        self.c.execute("DELETE FROM payments WHERE id=?1 AND NOT dirty AND NOT EXISTS(SELECT 1 FROM pending WHERE payment=?1)", [id])?;
+        Ok(())
+    }
     /// 全量同步后删除服务器上已不存在的记录。
     pub fn retain(&self, keep: &[Payment]) -> Result<()> {
         for (p, dirty) in self.payments()? {
-            if !dirty && !keep.iter().any(|k| k.id == p.id) { self.remove(&p.id)?; }
+            if !dirty && !keep.iter().any(|k| k.id == p.id) {
+                self.remove_synced(&p.id)?;
+            }
         }
         Ok(())
     }
@@ -406,27 +548,29 @@ mod tests {
         s.save_local(&p()).unwrap();
         s.add_pending("a", EvidenceKind::Photo, b"jpg").unwrap();
 
-        assert!(s.relocate(&b, || anyhow::bail!("记不住位置")).is_err());
+        assert!(s.relocate(&b, |_| anyhow::bail!("记不住位置")).is_err());
         assert!(!b.exists() && s.dir() == a);
         let second = Connection::open(a.join(DB)).unwrap();
         second.query_row("SELECT count(*) FROM kv", [], |r| r.get::<_, i64>(0)).unwrap();
         s.c.pragma_update(None, "busy_timeout", 50).unwrap();
-        assert!(s.relocate(&b, || Ok(())).is_err(), "另一个窗口开着时不能搬");
+        assert!(s.relocate(&b, |_| Ok(())).is_err(), "另一个窗口开着时不能搬");
         drop(second);
         std::fs::create_dir_all(&c).unwrap();
         std::fs::write(c.join(DB), "别人的").unwrap();
-        assert!(s.relocate(&c, || Ok(())).is_err());
+        assert!(s.relocate(&c, |_| Ok(())).is_err());
         assert_eq!(std::fs::read_to_string(c.join(DB)).unwrap(), "别人的");
         s.add_pending("a", EvidenceKind::Photo, b"jpg2").unwrap();
 
-        assert_eq!(s.relocate(&b, || Ok(())).unwrap(), None);
+        assert_eq!(s.relocate(&b, |_| Ok(())).unwrap(), None);
         assert!(!a.exists(), "旧位置不留东西");
         drop(s);
         let mut s = Store::open(&b.join(DB)).unwrap();
         assert_eq!((s.payments().unwrap().len(), s.pending().unwrap().len(), s.token().as_deref()), (1, 2, Some("t1")));
         assert_eq!(s.c.query_row("SELECT count(*) FROM stash_payments", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         std::fs::write(b.join("我的笔记.txt"), "").unwrap();
-        assert_eq!(s.destroy().unwrap(), None);
+        assert!(s.destroy(Outstanding::default()).is_err());
+        assert_eq!(s.outstanding().unwrap(), Outstanding {drafts: 2, images: 2});
+        assert_eq!(s.destroy(Outstanding {drafts: 2, images: 2}).unwrap(), None);
         assert_eq!(std::fs::read_dir(&b).unwrap().count(), 1, "只删自己的文件");
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -440,10 +584,34 @@ mod tests {
         remote.version = 5;
         s.pulled(&remote).unwrap();
         assert_eq!(s.payment("a").unwrap().unwrap().0.note, "本地");
+        s.add_pending("a", EvidenceKind::Photo, b"attachment").unwrap();
         s.fork("a").unwrap();
+        assert_ne!(s.pending().unwrap()[0].payment, "a", "未上传的凭证要跟随本机副本");
         s.pulled(&remote).unwrap();
         let all = s.payments().unwrap();
         assert_eq!(all.len(), 2);
         assert!(all.iter().any(|(p, d)| *d && p.note == "[冲突副本] 本地" && p.version == 0));
+    }
+
+    #[cfg(target_os="macos")]
+    #[test]
+    fn unrelated_file_is_not_initialized_as_a_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(DB);
+        std::fs::write(&file, b"other").unwrap();
+        assert!(Store::existing(tmp.path()).is_err());
+        assert_eq!(std::fs::read(file).unwrap(), b"other");
+    }
+
+    #[test]
+    fn moving_inside_source_is_rejected() {
+        let parent = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        place::create(&parent).unwrap();
+        let mut s = Store::open(&parent.join(DB)).unwrap();
+        s.save_local(&p()).unwrap();
+        let result = s.relocate(&parent.join("nested"), |_| Ok(()));
+        assert!(result.is_err() && parent.join(DB).is_file());
+        drop(s);
+        std::fs::remove_dir_all(parent).unwrap();
     }
 }

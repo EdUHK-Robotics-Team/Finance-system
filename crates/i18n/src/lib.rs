@@ -40,9 +40,13 @@ mod tests {
     fn every_character_in_the_source_is_listed() {
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut missing = std::collections::BTreeSet::new();
-        for d in ["core", "server", "client"] {
-            for f in std::fs::read_dir(crates.join(d).join("src")).unwrap() {
-                let text = std::fs::read_to_string(f.unwrap().path()).unwrap();
+        let mut dirs = ["core", "server", "client"].map(|d| crates.join(d).join("src")).to_vec();
+        while let Some(dir) = dirs.pop() {
+            for f in std::fs::read_dir(dir).unwrap() {
+                let path = f.unwrap().path();
+                if path.is_dir() { dirs.push(path); continue; }
+                if !path.extension().is_some_and(|ext| ext == "rs") { continue; }
+                let text = std::fs::read_to_string(path).unwrap();
                 missing.extend(text.chars().filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c) && !super::table().map.contains_key(c.to_string().as_str())));
             }
         }

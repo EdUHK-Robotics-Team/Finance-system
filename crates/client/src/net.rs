@@ -31,12 +31,15 @@ pub enum Cmd {
     Export { ids: Vec<String>, dir: PathBuf, evidence: bool },
     MarkPaid(Vec<(String, i64, String)>),
     Logout,
+    #[cfg(not(any(windows, target_os = "macos")))]
     Relocate(PathBuf),
     /// 删除本机全部资料并退出程序。
-    Purge,
+    Purge(crate::store::Outstanding),
 }
 
 pub enum Msg {
+    #[cfg(target_os="macos")]
+    RestoreReview(crate::store::archive::Review),
     Purged,
     /// 登录时使用的服务器地址，以及取得的会话。
     LoggedIn(String, Session),
@@ -234,18 +237,22 @@ impl Worker {
                 let _ = open::that_detached(&out);
                 Ok(())
             }
+            #[cfg(not(any(windows, target_os = "macos")))]
             Cmd::Relocate(to) => {
-                let left = self.store.lock().unwrap().relocate(&to, || Ok(place::save(&to)?))?;
+                let left = self.store.lock().unwrap().relocate(&to, |_| Ok(place::save(&to)?))?;
                 self.say(match left {
                     None => Msg::Info(t!("资料已移到 {}", to.display())),
                     Some(d) => Msg::Error(t!("资料已移到新位置，但旧文件没有删掉，请手动删除：{}", d.display())),
                 });
                 Ok(())
             }
-            Cmd::Purge => {
-                if let Ok(api) = self.api() { let _ = api.call::<()>("POST", "/api/auth/logout"); }
-                let left = self.store.lock().unwrap().destroy()?;
-                place::forget();
+            Cmd::Purge(expected) => {
+                let api = self.api();
+                let mut store = self.store.lock().unwrap();
+                anyhow::ensure!(place::find() == place::Place::Ready(store.dir().to_owned()), "{}", t!("位置已改变，请重新打开程序。"));
+                let left = store.destroy(expected)?;
+                if let Ok(api) = api { std::thread::spawn(move || { let _ = api.call::<()>("POST", "/api/auth/logout"); }); }
+                if left.is_none() { place::forget(); }
                 match left { None => self.say(Msg::Purged), Some(d) => self.say(Msg::Error(t!("有文件没有删掉，请退出程序后手动删除：{}", d.display()))) }
                 Ok(())
             }
@@ -300,6 +307,39 @@ impl Worker {
 
     fn sync(&self) -> Result<()> {
         let api = self.api()?;
+        #[cfg(target_os="macos")]
+        if self.store.lock().unwrap().needs_review()? {
+            // 恢复后的第一轮严格只读。账号核对通过且用户确认之前绝不提交队列。
+            let remote:SyncResponse=api.call("GET","/api/sync?since=0")?;
+            let store=self.store.lock().unwrap();
+            anyhow::ensure!(store.get("account").as_deref()==Some(&remote.me.email.to_lowercase()),"{}",t!("服务器账号与备份不一致"));
+            let mut review = crate::store::archive::Review { account: remote.me.email.to_lowercase(), ..Default::default() };
+            for (p,dirty) in store.payments()? {
+                if !dirty{continue;}
+                let status=match remote.payments.iter().find(|r| r.id==p.id) {
+                    Some(r) if crate::store::archive::identical(&p,r) => {
+                        review.matched.push(r.clone());
+                        t!("服务器已有相同内容").to_owned()
+                    }
+                    Some(r) if p.version!=r.version=>t!("本机版本 {}，服务器版本 {}",p.version,r.version),
+                    Some(_)=>t!("有本机修改").to_owned(),
+                    None=>t!("仅在本机").to_owned(),
+                };
+                review.lines.push(t!("{}　·　{status}",lang::title(&p)));
+            }
+            for e in store.pending()? {
+                let found = remote.payments.iter().find(|p| p.id == e.payment)
+                    .and_then(|p| p.evidence.iter().find(|v| v.id == e.id));
+                let state = if let Some(v) = found {
+                    anyhow::ensure!(v.kind == e.kind && v.sha256 == sha256(&e.jpeg), "{}", t!("同编号凭证内容不同，已暂停上传"));
+                    review.images.push((e.id, v.sha256.clone()));
+                    t!("服务器已有相同凭证")
+                } else { t!("待上传") };
+                review.lines.push(t!("{}　·　{state}",e.kind.show()));
+            }
+            self.say(Msg::RestoreReview(review));
+            return Ok(());
+        }
         let mut full = false;
         let mut busy = None;
         // 1. 上传本地修改
@@ -347,8 +387,7 @@ impl Worker {
                 // 404：所属申请尚未上传成功，留在队列。
                 Err(x) if code(&x) == Some(404) => {}
                 Err(x) if code(&x) == Some(422) => {
-                    self.store.lock().unwrap().drop_pending(&e.id)?;
-                    self.say(Msg::Error(t!("{} 未能上传：{x}", e.kind.show())));
+                    self.say(Msg::Error(t!("{} 未能上传，原图仍保留在本机：{x}", e.kind.show())));
                 }
                 Err(x) => return Err(x),
             }
@@ -365,7 +404,7 @@ impl Worker {
         {
             let s = self.store.lock().unwrap();
             for p in &r.payments { s.pulled(p)?; }
-            for id in &r.deleted { s.remove(id)?; }
+            for id in &r.deleted { s.remove_synced(id)?; }
             if since == 0 { s.retain(&r.payments)?; }
             s.set("rev", &r.rev.to_string())?;
             s.set("epoch", &r.epoch)?;
@@ -444,6 +483,80 @@ fn wait_code(l: &TcpListener, state: &str, cancel: &AtomicBool, limit: Duration)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn restored_queue_is_read_only_until_confirmed() {
+        std::env::set_var("FINANCE_NO_KEYCHAIN", "1");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let me = User { id: 1, email: "a@example.com".into(), name: "A".into(), abbr: "A".into(), is_finance: false, is_admin: false };
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("cache.db")).unwrap();
+        store.sign_in(&base, &me, "t").unwrap();
+        let mut p = Payment::new("draft".into(), Kind::Reimburse, "2026-12-18".parse().unwrap());
+        p.products[0].title = "原文螺丝钉".into();
+        store.save_local(&p).unwrap();
+        store.add_pending("draft", EvidenceKind::Photo, b"test").unwrap();
+        let mut restored = store.snapshot().unwrap().restore(&dir.path().join("new"), None, |_| Ok(())).unwrap();
+        restored.sign_in(&base, &me, "t").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let w = Worker { store: Arc::new(Mutex::new(restored)), tx, ctx: Default::default() };
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut first = String::new();
+            r.read_line(&mut first).unwrap();
+            assert!(first.starts_with("GET /api/sync?since=0 "), "{first}");
+            loop { let mut h = String::new(); r.read_line(&mut h).unwrap(); if h.trim().is_empty() { break; } }
+            let rate = RateInfo { date: p.txn_date, currency: Currency::Cny, rate: None, source: RateSource::Pending, note: String::new() };
+            let out = serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me, payments: vec![p], deleted: vec![], fx_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new() }).unwrap();
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).unwrap();
+        });
+        w.sync().unwrap();
+        server.join().unwrap();
+        let Msg::RestoreReview(review) = rx.try_recv().unwrap() else { panic!() };
+        assert!(review.lines.len() == 2 && review.lines[0].contains("原文螺丝钉"));
+        let s = w.store.lock().unwrap();
+        assert!(s.needs_review().unwrap());
+        assert_eq!(s.outstanding().unwrap().total(), 2);
+        s.allow_upload(&review).unwrap();
+        assert_eq!(s.outstanding().unwrap().drafts, 0, "已经同步的草稿不重复提交");
+        assert_eq!(s.outstanding().unwrap().images, 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rejected_photo_survives_remote_deletion() {
+        std::env::set_var("FINANCE_NO_KEYCHAIN", "1");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let me = User { id: 1, email: "a@example.com".into(), name: "A".into(), abbr: "A".into(), is_finance: false, is_admin: false };
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("cache.db")).unwrap();
+        store.sign_in(&base, &me, "t").unwrap();
+        let p = Payment::new("draft".into(), Kind::Reimburse, "2026-12-18".parse().unwrap());
+        store.pulled(&p).unwrap();
+        store.add_pending("draft", EvidenceKind::Photo, b"only-copy").unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let w = Worker { store: Arc::new(Mutex::new(store)), tx, ctx: Default::default() };
+        let server = std::thread::spawn(move || {
+            let rate = RateInfo { date: p.txn_date, currency: Currency::Cny, rate: None, source: RateSource::Pending, note: String::new() };
+            let out = serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me, payments: vec![], deleted: vec![p.id], fx_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new() }).unwrap();
+            for (status, data) in [(422, r#"{"error":"invalid"}"#), (200, out.as_str())] {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                loop { let mut h = String::new(); reader.read_line(&mut h).unwrap(); if h.trim().is_empty() { break; } }
+                if status == 422 { reader.read_exact(&mut [0;9]).unwrap(); }
+                write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len()).unwrap();
+            }
+        });
+        w.sync().unwrap();
+        server.join().unwrap();
+        let s = w.store.lock().unwrap();
+        assert_eq!(s.pending().unwrap()[0].jpeg, b"only-copy");
+        assert!(s.payment("draft").unwrap().is_some());
+    }
 
     /// 服务器存好了内容，但回应丢失：重传不能产生“冲突副本”。
     #[test]

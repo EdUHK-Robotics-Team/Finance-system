@@ -1,8 +1,13 @@
 //! 欢迎页、新手引导、软件设定与团队设定。
-use crate::{lang::{self, t}, net::Cmd, theme::*, ui::{App, Page}};
+#[cfg(any(windows, target_os = "macos"))]
+use crate::local::appearance;
+use crate::{lang::{self, t}, theme::*, ui::{App, Page}};
 use eframe::egui::{self, *};
 use finance_core::*;
+#[cfg(not(any(windows, target_os = "macos")))]
 use finance_secret::place;
+#[cfg(not(any(windows, target_os = "macos")))]
+use crate::net::Cmd;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +40,7 @@ impl Prefs {
 }
 
 /// 语言与外观；返回有没有改动。
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn appearance(ui: &mut Ui, p: &mut Prefs) -> bool {
     let before = (p.trad, p.look);
     Grid::new("appearance").num_columns(2).spacing(vec2(18.0, 10.0)).show(ui, |ui| {
@@ -54,6 +60,7 @@ pub fn appearance(ui: &mut Ui, p: &mut Prefs) -> bool {
 
 pub fn team_logo(ctx: &Context) -> Option<TextureHandle> { texture(ctx, "logo", include_bytes!("../assets/team-logo-medium.png"), 600) }
 /// 队徽是深色的，夜间垫浅色底板，不改动队徽本身。
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn show_logo(ui: &mut Ui, l: &Option<TextureHandle>) {
     let Some(l) = l else { return };
     let size = l.size_vec2() * (230.0 / l.size_vec2().x);
@@ -63,6 +70,7 @@ pub fn show_logo(ui: &mut Ui, l: &Option<TextureHandle>) {
     Image::new(l).paint_at(ui, r.shrink(pad));
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn step(ui: &mut Ui, n: usize, title: &str, text: &str) {
     ui.horizontal_top(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
@@ -125,24 +133,43 @@ impl App {
 
     pub fn settings_page(&mut self, ui: &mut Ui) {
         ui.label(strong(t!("软件设定"), 24.0));
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            card(ui, |ui| { heading(ui, icon::TRANSLATE, t!("语言与外观")); self.appearance(ui); ui.label(muted(t!("只影响这台电脑。商品标题、姓名和备注始终按原文显示。"))); });
-            card(ui, |ui| {
-                heading(ui, icon::USER_CIRCLE, t!("账号"));
-                let m = self.me.clone();
-                Grid::new("account").num_columns(2).spacing(vec2(18.0, 8.0)).show(ui, |ui| {
-                    if let Some(m) = &m {
-                        let role = match (m.is_finance, m.is_admin) { (true, true) => t!("财务、管理员"), (true, false) => t!("财务"), (false, true) => t!("管理员"), _ => t!("普通成员") };
-                        for (k, v) in [(t!("姓名"), format!("{}  ({})", m.name, m.abbr)), (t!("邮箱"), m.email.clone()), (t!("身份"), role.to_string()), (t!("服务器"), self.server.clone()),
-                            (t!("登录信息"), if self.store.lock().unwrap().keychain { t!("保存在系统钥匙串") } else { t!("保存在本机文件（这台电脑没有可用的钥匙串）") }.to_string())] {
-                            ui.label(muted(k));
-                            ui.label(v);
-                            ui.end_row();
-                        }
-                    }
-                });
-                if danger(ui, &with(icon::SIGN_OUT, t!("退出登录"))).clicked() { self.confirm_logout = true; }
+        #[cfg(any(windows, target_os = "macos"))]
+        let tab = {
+            ui.horizontal(|ui|{
+                for (i,title) in [t!("语言与外观"),t!("账号"),t!("本机资料"),t!("帮助")].into_iter().enumerate(){
+                    if ui.selectable_label(self.local.tab==i,title).clicked(){self.local.tab=i;self.local.refresh_size();}
+                }
             });
+            ui.separator();
+            Some(self.local.tab)
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let tab:Option<usize>=None;
+        ScrollArea::vertical().id_salt(("settings",tab)).auto_shrink(false).show(ui, |ui| {
+            if tab.is_none_or(|i| i == 0) {
+                card(ui, |ui| { heading(ui, icon::TRANSLATE, t!("语言与外观")); self.appearance(ui); ui.label(muted(t!("只影响这台电脑。商品标题、姓名和备注始终按原文显示。"))); });
+            }
+            if tab.is_none_or(|i| i == 1) {
+                card(ui, |ui| {
+                    heading(ui, icon::USER_CIRCLE, t!("账号"));
+                    let m = self.me.clone();
+                    Grid::new("account").num_columns(2).spacing(vec2(18.0, 8.0)).show(ui, |ui| {
+                        if let Some(m) = &m {
+                            let role = match (m.is_finance, m.is_admin) { (true, true) => t!("财务、管理员"), (true, false) => t!("财务"), (false, true) => t!("管理员"), _ => t!("普通成员") };
+                            for (k, v) in [(t!("姓名"), format!("{}  ({})", m.name, m.abbr)), (t!("邮箱"), m.email.clone()), (t!("身份"), role.to_string()), (t!("服务器"), self.server.clone()),
+                                (t!("登录信息"), if self.store.lock().unwrap().keychain { t!("保存在系统钥匙串") } else { t!("保存在本机文件（这台电脑没有可用的钥匙串）") }.to_string())] {
+                                ui.label(muted(k));
+                                ui.label(v);
+                                ui.end_row();
+                            }
+                        }
+                    });
+                    if danger(ui, &with(icon::SIGN_OUT, t!("退出登录"))).clicked() { self.confirm_logout = true; }
+                });
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            if tab==Some(2) {self.local_card(ui);}
+            #[cfg(not(any(windows, target_os = "macos")))]
             card(ui, |ui| {
                 heading(ui, icon::FOLDER_OPEN, t!("本机资料"));
                 let dir = self.store.lock().unwrap().dir().to_path_buf();
@@ -161,14 +188,18 @@ impl App {
                 });
                 ui.label(muted(t!("卸载程序不会删除这些资料。不再使用这台电脑时，请先在这里清除。")));
             });
-            card(ui, |ui| {
-                heading(ui, icon::QUESTION, t!("帮助"));
-                ui.horizontal(|ui| {
-                    if ui.button(with(icon::BOOK_OPEN, t!("重看新手引导"))).clicked() { self.start_tour(); }
-                    if ui.button(with(icon::SPARKLE, t!("让 AI 帮我填"))).clicked() { self.ai_help = true; }
+            if tab.is_none_or(|i| i == 3) {
+                card(ui, |ui| {
+                    heading(ui, icon::QUESTION, t!("帮助"));
+                    ui.horizontal(|ui| {
+                        if ui.button(with(icon::BOOK_OPEN, t!("重看新手引导"))).clicked() { self.start_tour(); }
+                        if ui.button(with(icon::SPARKLE, t!("让 AI 帮我填"))).clicked() { self.ai_help = true; }
+                    });
+                    #[cfg(target_os="macos")]
+                    ui.label(muted(t!("Finder 和 AppCleaner 仍可删除本机资料。清理前请先同步，并将未上传的草稿和凭证备份到另一块磁盘。")));
+                    ui.label(muted(t!("版本 {}", env!("CARGO_PKG_VERSION"))));
                 });
-                ui.label(muted(t!("版本 {}", env!("CARGO_PKG_VERSION"))));
-            });
+            }
         });
     }
 
