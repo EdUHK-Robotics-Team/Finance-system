@@ -28,7 +28,7 @@ macro_rules! show { ($($t:ty)*) => { $(impl Show for $t { fn show(self) -> Strin
 show!(Platform Currency PayMethod Kind Status EvidenceKind Action);
 
 pub fn platform(p: &Payment) -> String { if p.platform == Platform::Other { t!("其他：{}", p.platform_other) } else { p.platform.show() } }
-pub fn pay(p: &Payment) -> String { if p.pay_method == PayMethod::Card { t!("信用卡 {}", p.card_no) } else { p.pay_method.show() } }
+pub fn pay(p: &Payment) -> String { if p.pay_method == PayMethod::Card { t!("信用卡 {}", last4(&p.card_no)) } else { p.pay_method.show() } }
 pub fn title(p: &Payment) -> String {
     let first = p.products.iter().map(|x| x.title.trim()).find(|t| !t.is_empty()).unwrap_or(t!("未命名"));
     if p.products.len() > 1 { t!("{first} 等 {} 件商品", p.products.len()) } else { first.into() }

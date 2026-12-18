@@ -165,6 +165,7 @@ async fn put_payment(State(a): State<Shared>, h: HeaderMap, Path(id): Path<Strin
         }
         if n.category.is_some() && n.category != p.category { known_category(&tx, n.category.as_deref().unwrap_or(""))?; }
         p.copy_editable_from(&n);
+        p.tidy_card();
         p.version += 1;
         db::save(&tx, &p)?;
         let p = db::payment(&tx, &id)?.context("保存后丢失")?;

@@ -302,6 +302,8 @@ fn perform(a: &App, h: &HeaderMap, me: &finance_core::User, f: &Fields) -> Resul
             anyhow::ensure!(id != me.id || (on("admin") && !on("disabled")), "不能取消自己的管理员权限");
             let email: String = tx.query_row("SELECT email FROM users WHERE id=?1", [id], |r| r.get(0))?;
             tx.execute("UPDATE users SET name=?1,abbr=?2,is_finance=?3,is_admin=?4,disabled=?5 WHERE id=?6", params![get("name"), abbr, on("finance"), on("admin"), on("disabled"), id]).context("缩写可能已被使用")?;
+            // 只靠 disabled 标记的话，重新启用后旧登录会复活。
+            if on("disabled") { tx.execute("DELETE FROM sessions WHERE user_id=?1", [id])?; }
             // 姓名和缩写出现在编号里，让客户端重新拉取。
             tx.execute("UPDATE payments SET rev=?1 WHERE owner_id=?2", params![db::bump(&tx, "rev")?, id])?;
             let m = format!("更新 {email}：{} {abbr} 财务={} 管理员={} 停用={}", get("name"), on("finance"), on("admin"), on("disabled"));

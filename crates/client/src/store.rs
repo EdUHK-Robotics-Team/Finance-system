@@ -16,6 +16,11 @@ pub struct Store {
 const MIGRATIONS: &[&str] = &[];
 const VERSION: i64 = 1 + MIGRATIONS.len() as i64;
 
+pub fn sha256(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
 pub struct Pending { pub id: String, pub payment: String, pub kind: EvidenceKind, pub jpeg: Vec<u8> }
 
 impl Store {
@@ -52,6 +57,8 @@ impl Store {
             let email = s.get("me").and_then(|m| serde_json::from_str::<User>(&m).ok()).map(|u| u.email.to_lowercase()).filter(|e| !e.is_empty());
             if let Some(e) = email { s.set("account", &e)?; }
         }
+        // 旧版本按编号缓存图片，无法确认对应哪份内容；服务器上都有，需要时重新下载。
+        s.c.execute("DELETE FROM blobs WHERE length(id)<>64", [])?;
         // 旧版本把令牌写在缓存里：移进钥匙串并清除。全新安装时不访问钥匙串，避免无故弹窗。
         if let Some(t) = s.get("token") { s.set_token(&t)?; }
         else if s.get("me").is_some() { s.token = finance_secret::get(&s.dir); s.keychain = s.token.is_some(); }
@@ -217,11 +224,12 @@ impl Store {
         self.c.execute("DELETE FROM pending WHERE id=?1", [id])?;
         Ok(())
     }
+    /// 已上传的按内容的 SHA-256 查找，待上传的按编号。编号可能被重复使用，不能用来认图片。
     pub fn blob(&self, id: &str) -> Option<Vec<u8>> {
         self.c.query_row("SELECT jpeg FROM blobs WHERE id=?1 UNION ALL SELECT jpeg FROM pending WHERE id=?1", [id], |r| r.get(0)).optional().ok().flatten()
     }
-    pub fn put_blob(&self, id: &str, jpeg: &[u8]) -> Result<()> {
-        self.c.execute("INSERT OR REPLACE INTO blobs VALUES(?1,?2)", params![id, jpeg])?;
+    pub fn put_blob(&self, jpeg: &[u8]) -> Result<()> {
+        self.c.execute("INSERT OR REPLACE INTO blobs VALUES(?1,?2)", params![sha256(jpeg), jpeg])?;
         Ok(())
     }
 }
