@@ -17,6 +17,7 @@
 - [业务规则](docs/业务规则.md)
 - [架构设计](docs/架构设计.md) · [界面设计](docs/界面设计.md) · [设计决策](docs/设计决策.md)
 - [开发指南](docs/开发指南.md) · [分支管理与版本发布](docs/分支管理.md)；开发约定见 [AGENTS.md](AGENTS.md)
+- [安全说明](docs/安全说明.md) · [报告漏洞](SECURITY.md)（请不要在公开 Issue 里描述漏洞）
 
 ## 开发
 

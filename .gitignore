@@ -16,3 +16,6 @@ finance-export-*.zip
 *.partial
 *.log
 .env
+
+# 安全审查报告含有未修复的漏洞细节，不公开
+/docs/安全审查-*.md
