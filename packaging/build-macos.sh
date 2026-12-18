@@ -4,6 +4,8 @@ set -eu
 umask 022
 cd "$(dirname "$0")/.."
 export MACOSX_DEPLOYMENT_TARGET=11.0
+# 通用程序含两份代码。字体改放 Resources，只装一份。
+export FINANCE_BUNDLED_FONTS=1
 VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 # 系统要求这里只有数字，预发布后缀要去掉。
 NUM=${VER%%-*}
@@ -16,7 +18,7 @@ I=$(mktemp -d)/icon.iconset; mkdir -p "$I"
 for S in 16 32 128 256 512; do sips -z $S $S packaging/macos/icon.png --out "$I/icon_${S}x${S}.png" >/dev/null; done
 for S in 16 32 128 256; do D=$((S*2)); sips -z $D $D packaging/macos/icon.png --out "$I/icon_${S}x${S}@2x.png" >/dev/null; done
 iconutil -c icns "$I" -o "$A/Contents/Resources/icon.icns"
-cp crates/client/assets/NotoSansSC-LICENSE.txt "$A/Contents/Resources/"
+cp crates/client/assets/NotoSansSC-Regular.otf crates/client/assets/NotoSansSC-Bold.otf crates/client/assets/NotoSansSC-LICENSE.txt "$A/Contents/Resources/"
 cat > "$A/Contents/Info.plist" <<X
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -42,5 +44,8 @@ D="dist/EdUHK-Finance_${VER}_universal.dmg"
 rm -f "$D"
 "$V/bin/dmgbuild" -s packaging/macos/dmg.py -D app="$A" -D here=packaging/macos "EdUHK Robotics Finance" "$D"
 hdiutil verify -quiet "$D"
+# 字体若又被内嵌，安装包会多出十几 MB，却没有别的迹象。
+SIZE=$(stat -f %z "$D")
+[ "$SIZE" -lt 36000000 ] || { echo "DMG 有 $SIZE 字节，超过 36 MB，请检查字体是否重复" >&2; exit 1; }
 rm -rf "$V"
 echo "$D"

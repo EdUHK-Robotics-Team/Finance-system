@@ -776,7 +776,7 @@ mod tests {
     fn final_confirmation_is_compact_and_escape_cancels() {
         let _guard = crate::lang::TEST_LANGUAGE.lock().unwrap();
         let ctx = Context::default();
-        install(&ctx);
+        install(&ctx).unwrap();
         let mut manager =
             Manager { state: Dialog::Final(Outstanding { drafts: 1, images: 0 }, false), ..Default::default() };
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1240., 820.));
@@ -813,7 +813,7 @@ mod tests {
     fn backup_buttons_fit_the_smallest_window() {
         let _guard = crate::lang::TEST_LANGUAGE.lock().unwrap();
         let ctx = Context::default();
-        install(&ctx);
+        install(&ctx).unwrap();
         let mut manager = Manager { state: Dialog::Save("/Volumes/Backup/Finance.enc".into()), ..Default::default() };
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(980., 620.));
         for trad in [true, false] {

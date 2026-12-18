@@ -22,7 +22,7 @@ impl Root {
         Self::from_place(ctx,place::find(),place::forced().is_some())
     }
     fn from_place(ctx:&Context, location:Place, _forced:bool) -> Result<Self> {
-        install(ctx);
+        install(ctx)?;
         let mut error = None;
         let missing = match location {
             Place::Ready(dir) => {

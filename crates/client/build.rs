@@ -1,6 +1,10 @@
 fn main() {
     println!("cargo:rerun-if-env-changed=FINANCE_SERVER_URL");
     println!("cargo:rerun-if-changed=assets/app-icon.ico");
+    // 由 packaging/build-macos.sh 设置。通用程序含两份代码，字体内嵌就会装两遍。
+    println!("cargo:rerun-if-env-changed=FINANCE_BUNDLED_FONTS");
+    println!("cargo:rustc-check-cfg=cfg(bundled_fonts)");
+    if std::env::var_os("FINANCE_BUNDLED_FONTS").is_some() { println!("cargo:rustc-cfg=bundled_fonts"); }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=mac_auth.m");
         println!("cargo:rustc-link-lib=framework=LocalAuthentication");

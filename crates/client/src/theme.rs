@@ -38,10 +38,24 @@ pub fn follow(ctx: &Context) { IS_DARK.store(ctx.theme() == Theme::Dark, Orderin
 
 pub fn bold() -> FontFamily { FontFamily::Name("bold".into()) }
 
-pub fn install(ctx: &Context) {
+#[cfg(not(bundled_fonts))]
+macro_rules! font { ($name:literal) => { FontData::from_static(include_bytes!(concat!("../assets/", $name))) } }
+#[cfg(bundled_fonts)]
+macro_rules! font { ($name:literal) => { FontData::from_owned(bundled(&std::env::current_exe()?, $name)?) } }
+
+/// 读取 .app 里的字体。经符号链接启动时，要先找到程序真正的位置。
+#[cfg(any(bundled_fonts, test))]
+fn bundled(exe: &std::path::Path, name: &str) -> anyhow::Result<Vec<u8>> {
+    use anyhow::Context as _;
+    let exe = exe.canonicalize()?;
+    let file = exe.parent().and_then(|p| p.parent()).context("程序位置不正确")?.join("Resources").join(name);
+    std::fs::read(&file).with_context(|| format!("应用不完整，请重新安装。缺少 {}", file.display()))
+}
+
+pub fn install(ctx: &Context) -> anyhow::Result<()> {
     let mut f = FontDefinitions::empty();
-    f.font_data.insert("r".into(), FontData::from_static(include_bytes!("../assets/NotoSansSC-Regular.otf")).into());
-    f.font_data.insert("b".into(), FontData::from_static(include_bytes!("../assets/NotoSansSC-Bold.otf")).into());
+    f.font_data.insert("r".into(), font!("NotoSansSC-Regular.otf").into());
+    f.font_data.insert("b".into(), font!("NotoSansSC-Bold.otf").into());
     // 图标字体排在最后，只补中文字体没有的字符。
     f.font_data.insert("icon".into(), egui_phosphor::Variant::Regular.font_data().into());
     for fam in [FontFamily::Proportional, FontFamily::Monospace] { f.families.insert(fam, vec!["r".into(), "icon".into()]); }
@@ -50,6 +64,7 @@ pub fn install(ctx: &Context) {
     // 系统没有提供偏好时用日间。
     ctx.options_mut(|o| o.fallback_theme = Theme::Light);
     for (theme, p) in [(Theme::Light, &LIGHT), (Theme::Dark, &DARK)] { ctx.style_mut_of(theme, |s| style(s, p)); }
+    Ok(())
 }
 
 fn style(s: &mut Style, p: &Palette) {
@@ -179,4 +194,23 @@ pub fn texture(ctx: &Context, name: &str, bytes: &[u8], max: u32) -> Option<Text
     let img = img.to_rgba8();
     let ci = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img);
     Some(ctx.load_texture(name, ci, TextureOptions { mipmap_mode: Some(TextureFilter::Linear), ..TextureOptions::LINEAR }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn bundled_font_is_found_through_a_symlink() {
+        let root = std::env::temp_dir().join(format!("fin-font-{}", uuid::Uuid::new_v4()));
+        let app = root.join("A.app/Contents");
+        for d in ["MacOS", "Resources"] { std::fs::create_dir_all(app.join(d)).unwrap(); }
+        std::fs::write(app.join("MacOS/app"), "").unwrap();
+        std::fs::write(app.join("Resources/f.otf"), "font").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(app.join("MacOS/app"), &link).unwrap();
+        assert_eq!(bundled(&link, "f.otf").unwrap(), b"font");
+        assert!(bundled(&link, "none.otf").unwrap_err().to_string().contains("重新安装"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

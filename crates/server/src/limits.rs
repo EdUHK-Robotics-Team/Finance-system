@@ -57,7 +57,7 @@ impl Limits {
     }
 }
 
-/// 请求来源。服务只监听本机，外部请求必经 Caddy，由它写入最后一段地址，客户端伪造不了。
+/// 请求来源。服务只监听本机，外部请求必经反向代理，由它写入最后一段地址，客户端伪造不了。
 pub fn peer(h: &HeaderMap) -> String {
     h.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit(',').next()).map_or("direct".into(), |s| s.trim().into())
 }
