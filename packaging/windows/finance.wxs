@@ -51,6 +51,16 @@
       <ComponentRef Id="FontLicense" />
     </Feature>
 
+    <!-- 完成页只在完整交互安装时执行。两个私有属性互不影响，取消勾选时由 MSI 清空。 -->
+    <Property Id="FinLaunch" Value="1" />
+    <Property Id="FinDesktop" Value="1" />
+    <Binary Id="DesktopHelper" SourceFile="$(var.DesktopHelper)" />
+    <CustomAction Id="CreateDesktopLink" BinaryKey="DesktopHelper" DllEntry="CreateDesktopLink" Return="ignore" />
+    <CustomAction Id="RemoveDesktopLink" BinaryKey="DesktopHelper" DllEntry="RemoveDesktopLink" Return="ignore" />
+    <CustomAction Id="LaunchFinance" FileKey="AppExe" ExeCommand="" Return="asyncNoWait" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveDesktopLink" Before="RemoveShortcuts">Installed AND REMOVE~="ALL"</Custom>
+    </InstallExecuteSequence>
     <UIRef Id="FinanceUI" />
   </Product>
 
@@ -69,7 +79,7 @@
       <Property Id="DefaultUIFont" Value="Normal" />
       <Property Id="ErrorDialog" Value="FinErrorDlg" />
       <!-- 署名由团队指定，与客户端 setup.rs 的 CREDIT 一致。 -->
-      <Property Id="Credit" Value="by EdUHK Robotics Team Steven Zhang Yancheng, DEC 2027" />
+      <Property Id="Credit" Value="by EdUHK Robotics Team Steven Zhang Yancheng, DEC 2026" />
 
       <Dialog Id="FinSetupDlg" Width="370" Height="270" Title="安装 [ProductName]" TrackDiskSpace="yes">
         <Control Id="Install" Type="PushButton" ElevationShield="yes" X="232" Y="234" Width="60" Height="18" Default="yes" Text="安装">
@@ -155,11 +165,15 @@
 
       <Dialog Id="FinDoneDlg" Width="370" Height="270" Title="[ProductName]">
         <Control Id="OK" Type="PushButton" X="300" Y="234" Width="60" Height="18" Default="yes" Cancel="yes" Text="完成">
-          <Publish Event="EndDialog" Value="Return" />
+          <Publish Event="DoAction" Value="CreateDesktopLink" Order="1" Condition="NOT Installed AND FinDesktop" />
+          <Publish Event="DoAction" Value="LaunchFinance" Order="2" Condition="NOT Installed AND FinLaunch" />
+          <Publish Event="EndDialog" Value="Return" Order="3" />
         </Control>
         <Control Id="Logo" Type="Bitmap" X="0" Y="0" Width="370" Height="74" Text="Banner" />
         <Control Id="Title" Type="Text" X="20" Y="86" Width="330" Height="22" Transparent="yes" NoPrefix="yes" Text="{\Big}已完成" />
-        <Control Id="Note" Type="Text" X="20" Y="114" Width="330" Height="40" Hidden="yes" NoPrefix="yes" Text="从“开始”菜单打开 [ProductName]，第一次打开时选择资料存放位置。" ShowCondition="NOT Installed" />
+        <Control Id="Note" Type="Text" X="20" Y="114" Width="330" Height="40" Hidden="yes" NoPrefix="yes" Text="首次打开时可选择语言、外观和资料存放位置。以后也可以从“开始”菜单打开。" ShowCondition="NOT Installed" />
+        <Control Id="Launch" Type="CheckBox" X="20" Y="157" Width="330" Height="18" Hidden="yes" ShowCondition="NOT Installed" Property="FinLaunch" Text="安装完成后立即打开 [ProductName]" />
+        <Control Id="Desktop" Type="CheckBox" X="20" Y="182" Width="330" Height="18" Hidden="yes" ShowCondition="NOT Installed" Property="FinDesktop" Text="创建桌面快捷方式" />
         <Control Id="Line" Type="Line" X="0" Y="226" Width="370" Height="0" />
         <Control Id="CreditText" Type="Text" X="90" Y="256" Width="270" Height="11" NoPrefix="yes" Text="{\Small}[Credit]" />
       </Dialog>

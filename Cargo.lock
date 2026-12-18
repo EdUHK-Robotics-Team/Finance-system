@@ -1347,7 +1347,7 @@ dependencies = [
 
 [[package]]
 name = "finance-cli"
-version = "0.3.0-rc.2"
+version = "0.3.0-rc.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1363,10 +1363,11 @@ dependencies = [
 
 [[package]]
 name = "finance-client"
-version = "0.3.0-rc.2"
+version = "0.3.0-rc.3"
 dependencies = [
  "anyhow",
  "base64",
+ "cc",
  "chrono",
  "eframe",
  "egui-phosphor",
@@ -1376,23 +1377,27 @@ dependencies = [
  "finance-i18n-macro",
  "finance-secret",
  "image",
+ "libc",
  "open",
  "rand 0.9.5",
  "rfd",
+ "ring",
  "rusqlite",
  "rust_decimal",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sys-locale",
+ "tempfile",
  "ureq",
  "uuid",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]
 name = "finance-core"
-version = "0.3.0-rc.2"
+version = "0.3.0-rc.3"
 dependencies = [
  "anyhow",
  "calamine",
@@ -1410,26 +1415,27 @@ dependencies = [
 
 [[package]]
 name = "finance-i18n"
-version = "0.3.0-rc.2"
+version = "0.3.0-rc.3"
 
 [[package]]
 name = "finance-i18n-macro"
-version = "0.3.0-rc.2"
+version = "0.3.0-rc.3"
 dependencies = [
  "finance-i18n",
 ]
 
 [[package]]
 name = "finance-secret"
-version = "0.3.0-rc.2"
+version = "0.3.0-rc.3"
 dependencies = [
  "dirs",
  "keyring",
+ "tempfile",
 ]
 
 [[package]]
 name = "finance-server"
-version = "0.3.0-rc.2"
+version = "0.3.0-rc.3"
 dependencies = [
  "anyhow",
  "axum",

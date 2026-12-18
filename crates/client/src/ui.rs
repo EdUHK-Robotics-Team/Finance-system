@@ -1,4 +1,4 @@
-use crate::{lang::{self, t, tr, tr_record, Show}, settings::{show_logo, team_logo, Prefs}, net::{self, Cmd, Msg, Worker}, store::Store, theme::*, tour::{spot_rect, Tour}};
+use crate::{lang::{self, t, tr, tr_record, Show}, settings::{team_logo, Prefs}, net::{self, Cmd, Msg, Worker}, store::Store, theme::*, tour::{spot_rect, Tour}};
 use chrono::NaiveDate;
 use eframe::egui::{self, *};
 use finance_core::*;
@@ -35,10 +35,10 @@ pub struct App {
     pub fx_asked: HashMap<(NaiveDate, Currency), Instant>,
     fx_alert: Option<String>,
     outdated: Option<String>,
-    offline: Option<String>,
-    busy: usize,
-    next_sync: Instant,
-    last_sync: Option<chrono::DateTime<chrono::Local>>,
+    pub(crate) offline: Option<String>,
+    pub(crate) busy: usize,
+    pub(crate) next_sync: Instant,
+    pub(crate) last_sync: Option<chrono::DateTime<chrono::Local>>,
     toasts: Vec<(String, bool, Instant)>,
     search: String,
     filter: Option<Status>,
@@ -53,7 +53,10 @@ pub struct App {
     token: String,
     login: Option<Arc<AtomicBool>>,
     pub confirm_logout: bool,
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub confirm_purge: bool,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub local: crate::local::Manager,
     /// 等待二次确认的“标记为已报销”。
     confirm_paid: Option<Vec<Payment>>,
     paid_changed: bool,
@@ -91,6 +94,8 @@ impl App {
         let categories = store.get("categories").and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_default();
         let prefs: Prefs = store.get("prefs").and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default();
         prefs.apply(ctx);
+        #[cfg(any(windows, target_os = "macos"))]
+        let local = crate::local::Manager::settings(&store);
         let store = Arc::new(Mutex::new(store));
         let (tx, rx) = channel();
         let (msg_tx, msgs) = channel();
@@ -101,7 +106,12 @@ impl App {
             confirm_delete: false, viewer: None, textures: HashMap::new(), fetching: HashSet::new(), fx: HashMap::new(), fx_asked: HashMap::new(),
             fx_alert: None, outdated: None, offline: None, busy: 0, next_sync: Instant::now(), last_sync: None, toasts: vec![], search: String::new(), filter: None,
             picked: BTreeSet::new(), export_status: Status::Approved, export_evidence: true, rate_date: today(), rate_ccy: Currency::Cny,
-            rate_text: String::new(), rate_note: String::new(), server, token: String::new(), login: None, confirm_logout: false, confirm_purge: false, confirm_paid: None, paid_changed: false, reviewed: None, broken: HashSet::new(), paid_checked: false, budget, categories, budget_edit: None, ai_help: false, prefs, new_open: false, tour: None,
+            rate_text: String::new(), rate_note: String::new(), server, token: String::new(), login: None, confirm_logout: false,
+            #[cfg(not(any(windows, target_os = "macos")))]
+            confirm_purge: false,
+            #[cfg(any(windows, target_os = "macos"))]
+            local,
+            confirm_paid: None, paid_changed: false, reviewed: None, broken: HashSet::new(), paid_checked: false, budget, categories, budget_edit: None, ai_help: false, prefs, new_open: false, tour: None,
             logo: team_logo(ctx),
             emblem: texture(ctx, "emblem", include_bytes!("../assets/team-emblem.png"), 256),
         };
@@ -204,7 +214,9 @@ impl App {
                     self.server = server;
                     self.login = None;
                     let r = self.store.lock().unwrap().sign_in(&self.server, &s.user, &s.token);
-                    if let Err(e) = r { self.toast(t!("无法保存登录状态：{e}"), true); }
+                    if let Err(e) = r { self.toast(t!("无法保存登录状态：{e}"), true); continue; }
+                    #[cfg(any(windows, target_os = "macos"))]
+                    { self.local.clear_review(); self.local.fresh=false; }
                     self.me = Some(s.user);
                     self.budget = None;
                     self.token.clear();
@@ -213,6 +225,8 @@ impl App {
                     self.reload();
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
+                #[cfg(target_os = "macos")]
+                Msg::RestoreReview(lines) => self.local.review=Some(lines),
                 Msg::Synced { me, fx_alert, today_rate, budget, categories, min_client } => {
                     self.outdated = older_than(env!("CARGO_PKG_VERSION"), &min_client).then_some(min_client);
                     self.budget = budget;
@@ -245,6 +259,8 @@ impl App {
                 Msg::Done => self.busy = self.busy.saturating_sub(1),
             }
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.local.active() || self.local.reviewing() { return; }
         if self.me.is_some() && self.busy == 0 && Instant::now() >= self.next_sync {
             self.next_sync = Instant::now() + Duration::from_secs(30);
             self.send(Cmd::Sync);
@@ -252,6 +268,80 @@ impl App {
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 
+    fn login_fields(&mut self,ui:&mut Ui,ctx:&Context) {
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.label(muted(t!("服务器地址")));
+            let unlocked = self.store.lock().unwrap().get("restore_server").is_none();
+            ui.add_enabled(unlocked, TextEdit::singleline(&mut self.server).hint_text("https://finance.example.com").desired_width(f32::INFINITY).margin(vec2(10.0, 8.0)));
+            let s = self.server.trim();
+            if s.starts_with("http://") && !server_ok(s) {
+                ui.label(RichText::new(t!("http 连接未加密，不能登录，请改用 https")).size(12.5).color(pal().red));
+            }
+        });
+        ui.add_space(8.0);
+        if let Some(c) = &self.login {
+            ui.horizontal(|ui| { ui.spinner(); ui.label(t!("请在浏览器中完成登录…")); });
+            if ui.button(t!("取消")).clicked() { c.store(true, Ordering::Relaxed); }
+        } else if ui.add_sized([ui.available_width(),36.],Button::new(strong(with(icon::GOOGLE_LOGO,t!("使用 Google 账号登录")),14.).color(Color32::WHITE)).fill(pal().mint_fill)).clicked() {
+            self.server = self.server.trim().trim_end_matches('/').to_string();
+            if !server_ok(&self.server) { self.toast(t!("请填写服务器地址，以 https:// 开头"), true); }
+            else {
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.login = Some(cancel.clone());
+                let (server, tx, ctx) = (self.server.clone(), self.msg_tx.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(match net::google_login(&server, &cancel) { Ok(s) => Msg::LoggedIn(server, s), Err(e) => Msg::Error(format!("{e:#}")) });
+                    ctx.request_repaint();
+                });
+            }
+        }
+        ui.add_space(10.0);
+    }
+    fn emergency(&mut self,ui:&mut Ui) {
+        CollapsingHeader::new(muted(t!("使用管理员提供的应急口令"))).id_salt("token").show(ui, |ui| {
+            let login = ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(&mut self.token).password(true).hint_text(t!("口令"))
+                    .margin(vec2(10., 7.)).desired_width((ui.available_width() - 96.).max(100.)));
+                ui.button(t!("登录")).clicked()
+            }).inner;
+            if login && !self.token.trim().is_empty() {
+                self.server = self.server.trim().trim_end_matches('/').to_string();
+                let (server, token, tx, ctx) = (self.server.clone(), self.token.trim().to_string(), self.msg_tx.clone(), ui.ctx().clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(match net::token_login(&server, &token) { Ok(s) => Msg::LoggedIn(server, s), Err(e) => Msg::Error(format!("{e:#}")) });
+                    ctx.request_repaint();
+                });
+            }
+        });
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn login_screen(&mut self,ctx:&Context) {
+        use crate::local::{self,link};
+        let logo=self.logo.clone();
+        let dir=self.store.lock().unwrap().dir().to_owned();
+        local::welcome(ctx,&logo,|ui|{
+            if self.local.fresh {
+                ui.label(strong(t!("登录财务系统"),24.));
+                ui.label(muted(t!("填写管理员提供的服务器地址，使用队伍登记的账号登录。")));
+            } else {
+                ui.label(strong(t!("欢迎回来"),24.));
+                ui.label(muted(t!("已找到这台电脑上的资料，将沿用原位置。")));
+            }
+            self.login_fields(ui,ctx);
+            ui.horizontal(|ui|{
+                ui.label(strong(t!("本机资料"),14.));
+                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                    if ui.add_enabled_ui(self.login.is_none(),|ui|link(ui,icon::GEAR_SIX,t!("管理资料…"))).inner { self.local.manage(); }
+                });
+            });
+            local::location_box(ui,&dir,local::name(&dir),None);
+            ui.separator();
+            CollapsingHeader::new(muted(t!("语言与外观"))).id_salt("look").show(ui, |ui| self.appearance(ui));
+            self.emergency(ui);
+        });
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn login_screen(&mut self, ctx: &Context) {
         CentralPanel::default().frame(Frame::new().fill(pal().bg)).show(ctx, |ui| {
             ui.vertical_centered(|ui| {
@@ -260,49 +350,14 @@ impl App {
                 Frame::new().fill(pal().card).stroke(Stroke::new(1.0_f32, pal().line)).corner_radius(20).inner_margin(34)
                     .shadow(Shadow { offset: [0, 12], blur: 40, spread: 0, color: Color32::from_black_alpha(18) }).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    show_logo(ui, &self.logo);
+                    crate::settings::show_logo(ui, &self.logo);
                     ui.add_space(18.0);
                     ui.label(strong(t!("财务系统"), 24.0));
                     ui.label(muted(t!("报销与采购申请")));
                     ui.add_space(18.0);
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.label(muted(t!("服务器地址")));
-                        ui.add(TextEdit::singleline(&mut self.server).hint_text("https://finance.example.com").desired_width(f32::INFINITY).margin(vec2(10.0, 8.0)));
-                        let s = self.server.trim();
-                        if s.starts_with("http://") && !server_ok(s) {
-                            ui.label(RichText::new(t!("http 连接未加密，不能登录，请改用 https")).size(12.5).color(pal().red));
-                        }
-                    });
-                    ui.add_space(8.0);
-                    if let Some(c) = &self.login {
-                        ui.horizontal(|ui| { ui.spinner(); ui.label(t!("请在浏览器中完成登录…")); });
-                        if ui.button(t!("取消")).clicked() { c.store(true, Ordering::Relaxed); }
-                    } else if primary(ui, t!("    使用 Google 账号登录    ")).clicked() {
-                        self.server = self.server.trim().trim_end_matches('/').to_string();
-                        if !server_ok(&self.server) { self.toast(t!("请填写服务器地址，以 https:// 开头"), true); }
-                        else {
-                            let cancel = Arc::new(AtomicBool::new(false));
-                            self.login = Some(cancel.clone());
-                            let (server, tx, ctx) = (self.server.clone(), self.msg_tx.clone(), ctx.clone());
-                            std::thread::spawn(move || {
-                                let _ = tx.send(match net::google_login(&server, &cancel) { Ok(s) => Msg::LoggedIn(server, s), Err(e) => Msg::Error(format!("{e:#}")) });
-                                ctx.request_repaint();
-                            });
-                        }
-                    }
-                    ui.add_space(10.0);
+                    self.login_fields(ui,ctx);
                     CollapsingHeader::new(muted(t!("语言与外观"))).id_salt("look").show(ui, |ui| self.appearance(ui));
-                    CollapsingHeader::new(muted(t!("使用管理员提供的应急口令"))).id_salt("token").show(ui, |ui| {
-                        ui.add(TextEdit::singleline(&mut self.token).password(true).hint_text(t!("口令")).desired_width(f32::INFINITY));
-                        if ui.button(t!("登录")).clicked() && !self.token.trim().is_empty() {
-                            self.server = self.server.trim().trim_end_matches('/').to_string();
-                            let (server, token, tx, ctx) = (self.server.clone(), self.token.trim().to_string(), self.msg_tx.clone(), ctx.clone());
-                            std::thread::spawn(move || {
-                                let _ = tx.send(match net::token_login(&server, &token) { Ok(s) => Msg::LoggedIn(server, s), Err(e) => Msg::Error(format!("{e:#}")) });
-                                ctx.request_repaint();
-                            });
-                        }
-                    });
+                    self.emergency(ui);
                 });
             });
         });
@@ -320,6 +375,8 @@ impl App {
                 });
             });
             ui.add_space(18.0);
+            #[cfg(any(windows, target_os = "macos"))]
+            { ui.spacing_mut().item_spacing.y=4.; }
             let new = ui.add_sized([182.0, 38.0], egui::Button::new(strong(with(icon::PLUS, t!("新建")), 14.0).color(Color32::WHITE)).fill(pal().mint_fill).stroke(Stroke::NONE));
             spot_rect(ui, "new", new.rect);
             if new.clicked() { self.new_open = true; }
@@ -333,6 +390,12 @@ impl App {
             let current = if let Page::Detail(_) = self.page { self.back.clone() } else { self.page.clone() };
             for (p, icon, label, n) in nav { self.nav(ui, p, icon, label, n, &current); }
             ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    let (r,_) = ui.allocate_exact_size(vec2(182.,57.),Sense::hover());
+                    crate::local::credit(ui,r.shrink2(vec2(6.,0.)),true);
+                    ui.separator();
+                }
                 let dim = Color32::from_white_alpha(150);
                 let unsent = self.list.iter().filter(|x| x.1).count() + self.pending.len();
                 let warn = Color32::from_rgb(255, 196, 110);
@@ -345,8 +408,8 @@ impl App {
                 spot_rect(ui, "sync", sync.rect);
                 if sync.clicked() { self.next_sync = Instant::now(); }
                 if let Some(m) = &self.me {
-                    ui.label(RichText::new(&m.email).size(11.5).color(dim));
-                    ui.label(strong(format!("{}  {}", m.name, m.abbr), 14.0).color(Color32::WHITE));
+                    ui.add(Label::new(RichText::new(&m.email).size(11.5).color(dim)).truncate()).on_hover_text(&m.email);
+                    ui.add(Label::new(strong(format!("{}  {}", m.name, m.abbr), 14.0).color(Color32::WHITE)).truncate()).on_hover_text(&m.name);
                 }
                 ui.add_space(8.0);
                 self.nav(ui, Page::Settings, icon::GEAR_SIX, t!("软件设定"), 0, &current);
@@ -639,7 +702,7 @@ impl App {
         });
     }
 
-    fn overlays(&mut self, ctx: &Context) {
+    pub(crate) fn overlays(&mut self, ctx: &Context) {
         self.toasts.retain(|t| t.2.elapsed() < Duration::from_secs(if t.1 { 12 } else { 5 }));
         let mut close = None;
         Area::new("toasts".into()).anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -20.0)).order(Order::Foreground).show(ctx, |ui| {
@@ -748,15 +811,18 @@ impl App {
                 });
             });
         }
+        #[cfg(not(any(windows, target_os = "macos")))]
         if self.confirm_purge {
-            let unsent = self.list.iter().filter(|x| x.1).count() + self.pending.len();
+            let counts = self.store.lock().unwrap().outstanding();
+            let Ok(counts) = counts else {self.confirm_purge=false;self.toast(t!("无法核对待上传数量，已取消清除"),true);return;};
+            let unsent=counts.total();
             Modal::new("purge".into()).frame(dialog()).show(ctx, |ui| {
                 ui.set_width(380.0);
                 ui.label(strong(t!("清除本机资料？"), 18.0));
                 ui.label(t!("会退出登录，删除这台电脑上的资料和设定，然后关闭程序。服务器上的数据和已导出的文件不受影响。"));
                 if unsent > 0 { notice(ui, &t!("还有 {unsent} 项没有上传，清除后会永久丢失。"), pal().red, pal().red_soft); }
                 ui.horizontal(|ui| {
-                    if danger(ui, &with(icon::TRASH, t!("清除并退出"))).clicked() { self.confirm_purge = false; self.send(Cmd::Purge); }
+                    if danger(ui, &with(icon::TRASH, t!("清除并退出"))).clicked() { self.confirm_purge = false; self.send(Cmd::Purge(counts)); }
                     if ui.button(t!("取消")).clicked() { self.confirm_purge = false; }
                 });
             });
@@ -786,8 +852,20 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         follow(ctx);
         self.pump(ctx);
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            if self.local.running(){ self.file_dialog(ctx); return; }
+            #[cfg(target_os="macos")]
+            if self.me.is_some() && self.store.lock().unwrap().needs_review().unwrap_or(true){
+                self.review_screen(ctx);
+                self.file_dialog(ctx);
+                return;
+            }
+        }
         if self.me.is_none() {
             self.login_screen(ctx);
+            #[cfg(any(windows, target_os = "macos"))]
+            self.file_dialog(ctx);
             return self.overlays(ctx);
         }
         self.tour_scene(ctx);
@@ -812,5 +890,48 @@ impl eframe::App for App {
             Page::Detail(_) => self.detail(ui),
         });
         self.overlays(ctx);
+        #[cfg(any(windows, target_os = "macos"))]
+        self.file_dialog(ctx);
+    }
+}
+
+#[cfg(all(test, any(windows, target_os="macos")))]
+mod login_tests {
+    use super::*;
+
+    #[test]
+    fn expanded_login_actions_stay_on_screen() {
+        let _guard = crate::lang::TEST_LANGUAGE.lock().unwrap();
+        let dir=std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let store=crate::store::Store::open(&dir.join("cache.db")).unwrap();
+        let ctx = Context::default();
+        install(&ctx);
+        let mut app=App::new(&ctx,store);
+        ctx.memory_mut(|m|m.set_everything_is_visible(true));
+        for (width,height) in [(980.,620.),(1066.,712.),(1240.,820.)] {
+            let screen = Rect::from_min_size(Pos2::ZERO,vec2(width,height));
+            let mut frame=||ctx.run(RawInput{screen_rect:Some(screen),..Default::default()},|ctx|app.login_screen(ctx));
+            for _ in 0..4 { let _=frame(); }
+            let mut visible=0;
+            for shape in frame().shapes {
+                if let Shape::Text(t)=shape.shape {
+                    let text=t.galley.text();
+                    if text==t!("登录") || text.contains("Google") || text.contains(t!("夜间")) {
+                        let rect=Rect::from_min_size(t.pos,t.galley.size());
+                        assert!(shape.clip_rect.intersect(screen).contains_rect(rect),"{text} 被裁切 {rect:?}");
+                        visible+=1;
+                    }
+                }
+            }
+            assert_eq!(visible,3,"两个折叠区同时展开后，夜间选项和两种登录按钮都要看得见");
+        }
+        drop(app);
+        // Windows 上后台线程可能仍在关闭 SQLite，此时暂时无法清理测试文件。
+        for _ in 0..50 {
+            if std::fs::remove_dir_all(&dir).is_ok() { return; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

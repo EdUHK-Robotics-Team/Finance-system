@@ -26,11 +26,18 @@ pub fn find() -> Place {
     default_dir().map_or(Place::Unset, |h| find_in(&h))
 }
 fn find_in(home: &Path) -> Place {
-    let chosen = fs::read_to_string(home.join(POINTER)).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_absolute());
+    // 位置记录不可读时不能退回旧库，恢复到新位置后旧库可能仍在。
+    let chosen = match fs::read_to_string(home.join(POINTER)) {
+        Ok(s) if s == "-" => return Place::Unset,
+        Ok(s) if Path::new(&s).is_absolute() => Some(PathBuf::from(s)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        _ => return Place::Missing(home.join(POINTER)),
+    };
     match chosen {
         Some(p) if p.join(DB).is_file() => Place::Ready(p),
         Some(p) => Place::Missing(p),
         None if home.join(DB).is_file() => Place::Ready(home.into()),
+        None if home.join(DB).try_exists().unwrap_or(true) => Place::Missing(home.to_owned()),
         None => Place::Unset,
     }
 }
@@ -48,9 +55,9 @@ pub fn looks_synced(p: &Path) -> bool {
 pub fn create(dir: &Path) -> io::Result<()> {
     if dir.is_dir() { return Ok(()); }
     if let Some(p) = dir.parent() { fs::create_dir_all(p)?; }
-    let mut b = fs::DirBuilder::new();
+    let b = &mut fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    std::os::unix::fs::DirBuilderExt::mode(b, 0o700);
     b.create(dir)
 }
 
@@ -65,15 +72,28 @@ fn save_in(home: &Path, dir: &Path) -> io::Result<()> {
         return match fs::remove_file(file) { Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e), _ => Ok(()) };
     }
     let text = dir.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "文件夹名称含有无法识别的字符"))?;
+    write_pointer(home, &file, text)
+}
+fn write_pointer(home: &Path, file: &Path, text: &str) -> io::Result<()> {
     create(home)?;
-    let tmp = home.join("location.tmp");
-    fs::write(&tmp, text)?;
-    fs::rename(tmp, file)
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(home)?;
+    tmp.write_all(text.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(file).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(home) { let _ = dir.sync_all(); }
+    Ok(())
 }
 
 /// 清除资料后，连同位置记录一起删掉。
 pub fn forget() { if forced().is_none() { if let Some(h) = default_dir() { forget_in(&h); } } }
 fn forget_in(home: &Path) {
+    // 恢复后可能还保留着原来的默认库。不能因清除新库就自动登录旧库。
+    if home.join(DB).try_exists().unwrap_or(true) {
+        let _ = write_pointer(home, &home.join(POINTER), "-");
+        return;
+    }
     let _ = fs::remove_file(home.join(POINTER));
     // 只删空文件夹，里面有别的东西就保留。
     let _ = fs::remove_dir(home);
@@ -108,6 +128,18 @@ mod tests {
         assert!(!home.exists());
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn clearing_restored_copy_does_not_reactivate_old_login() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let other = root.path().join("restored");
+        save_in(&home, &other).unwrap();
+        fs::write(home.join(DB), "old").unwrap();
+        forget_in(&home);
+        assert_eq!(find_in(&home), Place::Unset);
+        assert_eq!(fs::read(home.join(DB)).unwrap(), b"old");
+    }
+
     #[test]
     fn picks_our_own_folder() {
         assert_eq!(inside(Path::new("/d")), Path::new("/d").join(NAME));

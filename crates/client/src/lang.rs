@@ -44,11 +44,16 @@ pub fn title(p: &Payment) -> String {
     if p.products.len() > 1 { t!("{first} 等 {} 件商品", p.products.len()) } else { first.into() }
 }
 
+// 欢迎页测试也会切换全局语言，不能与翻译断言同时运行。
+#[cfg(test)]
+pub static TEST_LANGUAGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn only_our_own_words_are_converted() {
+        let _guard = TEST_LANGUAGE.lock().unwrap();
         set_trad(true);
         let name = "304不锈钢内六角螺丝钉【包邮】";
         assert_eq!(t!("“{name}”没有保存到服务器：{}", "张三"), "“304不锈钢内六角螺丝钉【包邮】”沒有儲存到伺服器：张三");

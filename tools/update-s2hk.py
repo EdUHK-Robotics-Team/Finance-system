@@ -18,7 +18,7 @@ PHRASES = {
     "分钟": "分鐘", "签收": "簽收", "注明": "註明", "备注": "備註", "程序": "程式", "字段": "欄位", "丢失": "遺失", "超时": "逾時", "点击": "按一下",
     "说": "說", "阅": "閱", "启": "啟", "兑": "兌", "为": "為", "线": "線", "众": "眾", "群": "群",
 }
-src = "".join(p.read_text("utf-8") for d in ("core", "server", "client") for p in (ROOT / "crates" / d / "src").glob("*.rs"))
+src = "".join(p.read_text("utf-8") for d in ("core", "server", "client") for p in (ROOT / "crates" / d / "src").rglob("*.rs"))
 cc = OpenCC("s2hk")
 han = sorted(set(re.findall(r"[\u4e00-\u9fff]", src)))
 out = ["# 由 tools/update-s2hk.py 生成，请勿手改。字形对照来自 OpenCC（Apache-2.0）。"]

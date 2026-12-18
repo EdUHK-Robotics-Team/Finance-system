@@ -123,7 +123,7 @@ jobs:
     # 固定 Debian 13，因为 build.py 针对它的 wixl 0.106 处理了几个缺陷
     container: debian:trixie
     steps:
-      - run: apt-get update && apt-get install -y --no-install-recommends wixl msitools imagemagick python3 ca-certificates
+      - run: apt-get update && apt-get install -y --no-install-recommends wixl msitools imagemagick python3 ca-certificates gcc-mingw-w64-x86-64-posix
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with: { name: windows-bin, path: bin }
