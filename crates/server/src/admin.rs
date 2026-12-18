@@ -1,6 +1,6 @@
 //! 管理控制台：独立端口，只监听服务器本机，经 SSH 隧道访问。
 use crate::api::{blocking, fail, Fail, Res, Shared};
-use crate::{auth, backup, db, fx, App};
+use crate::{auth, backup, db, fx, totp, App};
 use anyhow::{Context, Result};
 use axum::{
     body::Body,
@@ -22,6 +22,9 @@ pub fn router(app: Shared) -> Router {
         .route("/", get(home))
         .route("/login", get(google_start).post(token_login))
         .route("/callback", get(google_done))
+        .route("/2fa", get(second_page).post(second_step))
+        .route("/2fa/setup", get(setup_page))
+        .route("/2fa/do", post(second_act))
         .route("/do", post(act))
         .route("/export", post(export))
         .with_state(app)
@@ -98,6 +101,14 @@ async fn home(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Fields>) ->
                 if k.archived { "off" } else { "" }, esc(&k.name), if k.archived { "checked" } else { "" }, esc(&k.id));
         }
         b += r#"</table><form method="post" action="/do" style="margin-top:12px"><input name="name" placeholder="新领域的名称" size="28" maxlength="30"><button name="do" value="add-category">添加</button></form></section>"#;
+        b += "<section><h2>两步验证</h2>";
+        let two = if totp::enabled(&c, me.id)? {
+            let n = totp::codes_left(&c, me.id)?;
+            format!(r#"<p><span class=ok>已开启</span> 剩余 <span class={}>{n}</span> 个恢复码。</p><form method="post" action="/2fa/do"><input name="code" size="18" autocomplete="one-time-code" placeholder="动态码或恢复码"><button class="s" name="do" value="codes">重新生成恢复码</button><button class="s" name="do" value="off">关闭两步验证</button></form>"#, if n < 3 { "bad" } else { "ok" })
+        } else {
+            r#"<p>未开启。开启后，登录控制台除了 Google 账号，还要输入手机验证器上的动态码。支持 Google、Microsoft、Apple 等验证器。只影响你自己的账号。</p><form method="post" action="/2fa/do"><button name="do" value="start">开启两步验证</button></form>"#.into()
+        };
+        b += &format!("{two}</section>");
         b += "<section><h2>操作记录</h2><table>";
         let mut st = c.prepare("SELECT at,actor,text FROM audit ORDER BY id DESC LIMIT 60")?;
         let mut rows = st.query([])?;
@@ -109,11 +120,116 @@ async fn home(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Fields>) ->
     }).await
 }
 
+/// 第一步（Google 或一次性口令）已通过。开启了两步验证的，还要再核对动态码才给控制台会话。
 fn begin(a: &App, uid: i64, email: &str) -> Result<Response> {
     let c = a.db();
+    if totp::enabled(&c, uid)? {
+        let t = auth::new_session(&c, uid, "admin-2fa")?;
+        return Ok(([(header::SET_COOKIE, set_cookie("admin2fa", &t, 600))], Redirect::to("/2fa")).into_response());
+    }
     let t = auth::new_session(&c, uid, "admin")?;
     db::audit(&c, email, "登录管理控制台")?;
     Ok(([(header::SET_COOKIE, set_cookie("admin", &t, 8 * 3600))], Redirect::to("/")).into_response())
+}
+
+/// 含密钥或恢复码的页面不能留在浏览器缓存里。
+fn private(body: &str) -> Response { ([(header::CACHE_CONTROL, "no-store")], page(body)).into_response() }
+fn note(q: &Fields) -> String { q.get("msg").map(|m| format!("<p class=bad>{}</p>", esc(m))).unwrap_or_default() }
+fn back(to: &str, msg: &str) -> Response { Redirect::to(&format!("{to}?msg={}", finance_core::bom::pct(msg))).into_response() }
+fn half_in(a: &App, h: &HeaderMap) -> Result<Option<finance_core::User>> {
+    Ok(auth::session_user(&a.db(), &cookie(h, "admin2fa").unwrap_or_default(), "admin-2fa")?.filter(|u| u.is_admin))
+}
+
+async fn second_page(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Fields>) -> Res<Response> {
+    blocking(move || {
+        let Some(u) = half_in(&a, &h)? else { return Ok(Redirect::to("/").into_response()) };
+        Ok(private(&format!(r#"<section><h2>两步验证</h2><p>{}</p>{}<form method="post" action="/2fa"><input name="code" size="18" autocomplete="one-time-code" autofocus placeholder="6 位动态码"><button>验证</button></form>
+            <p>打开手机上的验证器查看动态码。手机不在身边时，可以输入一个恢复码。</p></section>"#, esc(&u.email), note(&q))))
+    }).await
+}
+
+async fn second_step(State(a): State<Shared>, h: HeaderMap, Form(f): Form<Fields>) -> Res<Response> {
+    blocking(move || {
+        same_origin(&h)?;
+        let Some(u) = half_in(&a, &h)? else { return Ok(Redirect::to("/").into_response()) };
+        if let Err(e) = a.limits.second_factor(u.id) { return Ok(back("/2fa", &e.to_string())); }
+        let mut c = a.db();
+        let tx = c.transaction()?;
+        let used = totp::verify(&tx, u.id, f.get("code").map_or("", |s| s), chrono::Utc::now().timestamp())?;
+        let r = match used {
+            None => {
+                db::audit(&tx, &u.email, "两步验证失败")?;
+                back("/2fa", "动态码或恢复码不正确")
+            }
+            Some(how) => {
+                auth::end_session(&tx, &cookie(&h, "admin2fa").unwrap_or_default())?;
+                let t = auth::new_session(&tx, u.id, "admin")?;
+                let text = if how == totp::Used::Recovery { format!("用恢复码登录管理控制台，剩余 {} 个", totp::codes_left(&tx, u.id)?) } else { "登录管理控制台".into() };
+                db::audit(&tx, &u.email, &text)?;
+                ([(header::SET_COOKIE, set_cookie("admin", &t, 8 * 3600))], Redirect::to("/")).into_response()
+            }
+        };
+        tx.commit()?;
+        Ok(r)
+    }).await
+}
+
+async fn setup_page(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Fields>) -> Res<Response> {
+    blocking(move || {
+        let me = admin(&a, &h)?;
+        let Some(secret) = totp::pending(&a.db(), me.id)? else { return Ok(Redirect::to("/").into_response()) };
+        let uri = totp::uri(&me.email, &secret);
+        let grouped = secret.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" ");
+        Ok(private(&format!(r#"<section><h2>开启两步验证</h2>{}
+            <p><b>1. 用验证器扫描二维码</b></p>{}
+            <ul><li>Google Authenticator：点“＋”→ 扫描二维码</li><li>Microsoft Authenticator：点“＋”→ 其他账户</li><li>Apple“密码”：验证码 → 添加，或用 iPhone 相机扫描</li></ul>
+            <p><a href="{}">在这台设备的验证器里打开</a></p>
+            <details><summary>无法扫描？手动输入密钥</summary><table style="width:auto"><tr><td>账户名</td><td>{}</td></tr><tr><td>密钥</td><td><code>{grouped}</code><br><input readonly value="{secret}" size="38" aria-label="密钥，便于复制"></td></tr><tr><td>类型</td><td>基于时间，6 位，30 秒，SHA-1</td></tr></table></details>
+            <p><b>2. 输入验证器显示的 6 位动态码</b></p>
+            <form method="post" action="/2fa/do"><input name="code" size="12" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位动态码"><button name="do" value="enable">确认开启</button></form>
+            <p>确认之前不会生效。<a href="/">暂不开启</a></p></section>"#, note(&q), totp::qr_svg(&uri)?, esc(&uri), esc(&me.email))))
+    }).await
+}
+
+async fn second_act(State(a): State<Shared>, h: HeaderMap, Form(f): Form<Fields>) -> Res<Response> {
+    blocking(move || {
+        same_origin(&h)?;
+        let me = admin(&a, &h)?;
+        let get = |k: &str| f.get(k).map(|s| s.trim()).unwrap_or("");
+        let now = chrono::Utc::now().timestamp();
+        if get("do") != "start" { if let Err(e) = a.limits.second_factor(me.id) { return Ok(back(if get("do") == "enable" { "/2fa/setup" } else { "/" }, &e.to_string())); } }
+        let mut c = a.db();
+        let tx = c.transaction()?;
+        let (codes, what) = match get("do") {
+            "start" => {
+                if let Err(e) = totp::start(&tx, me.id) { return Ok(back("/", &e.to_string())); }
+                tx.commit()?;
+                return Ok(Redirect::to("/2fa/setup").into_response());
+            }
+            "enable" => match totp::enable(&tx, me.id, get("code"), now) {
+                Ok(v) => {
+                    // 开启前在别处登录的会话没有经过两步验证。
+                    tx.execute("DELETE FROM sessions WHERE user_id=?1 AND scope='admin' AND token_hash<>?2", params![me.id, auth::hash(&cookie(&h, "admin").unwrap_or_default())])?;
+                    (v, "开启两步验证")
+                }
+                Err(e) => return Ok(back("/2fa/setup", &e.to_string())),
+            },
+            // 只凭一个已登录的浏览器不能改动两步验证，要再核对一次。
+            "codes" | "off" if totp::verify(&tx, me.id, get("code"), now)?.is_none() => return Ok(back("/", "操作失败：动态码或恢复码不正确")),
+            "codes" => (totp::new_codes(&tx, me.id)?, "重新生成恢复码"),
+            "off" => { totp::disable(&tx, me.id)?; (vec![], "关闭两步验证") }
+            _ => return fail(StatusCode::BAD_REQUEST, "未知操作"),
+        };
+        db::audit(&tx, &me.email, what)?;
+        db::bump(&tx, "rev")?; // 触发一次备份
+        tx.commit()?;
+        if codes.is_empty() { return Ok(back("/", "已关闭两步验证")); }
+        let txt = finance_core::bom::pct(&totp::recovery_txt(&me.email, &codes));
+        Ok(private(&format!(r#"<section><h2>保存恢复码</h2><p class=bad>只显示这一次，离开本页后无法再查看。</p><p>手机丢失或不在身边时，用其中一个代替动态码登录，每个只能用一次。</p>
+            <pre style="font-size:16px;line-height:1.8">{}</pre><p><a class="b" download="finance-recovery-codes.txt" href="data:text/plain;charset=utf-8,{txt}">下载恢复码（.txt）</a></p>
+            <p>两步验证已开启，其他浏览器上的控制台登录已退出。<a href="/">我已保存，返回控制台</a></p></section>"#, codes.join("
+"))))
+    }).await
 }
 
 async fn token_login(State(a): State<Shared>, h: HeaderMap, Form(f): Form<Fields>) -> Res<Response> {

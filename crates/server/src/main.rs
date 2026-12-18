@@ -5,6 +5,7 @@ mod backup;
 mod db;
 mod fx;
 mod limits;
+mod totp;
 
 use anyhow::{bail, Context, Result};
 use std::future::IntoFuture;
@@ -57,6 +58,7 @@ pub struct App {
 const HELP: &str = "finance-server [serve]                      启动服务
 finance-server add-user 邮箱 姓名 [finance] [admin]  添加队员
 finance-server admin-token 邮箱             生成管理控制台一次性口令
+finance-server reset-2fa 邮箱               关闭某位管理员的两步验证（手机和恢复码都丢失时）
 finance-server client-token 邮箱            生成客户端会话（Google 不可用时应急）
 finance-server backup                       立即备份
 finance-server export 文件.zip              导出全部数据
@@ -92,6 +94,14 @@ fn main() -> Result<()> {
             if scope == "admin-once" { c.execute("UPDATE sessions SET expires_at=unixepoch()+600 WHERE scope='admin-once' AND user_id=?1", [id])?; }
             db::audit(&c, "命令行", &format!("为 {email} 生成 {}", a[0]))?;
             println!("{token}");
+            Ok(())
+        }
+        ["reset-2fa", email] => {
+            let id: i64 = c.query_row("SELECT id FROM users WHERE email=?1", [email], |r| r.get(0)).context("找不到该用户")?;
+            totp::disable(&c, id)?;
+            c.execute("DELETE FROM sessions WHERE user_id=?1 AND scope IN ('admin','admin-2fa')", [id])?;
+            db::audit(&c, "命令行", &format!("关闭 {email} 的两步验证"))?;
+            println!("已关闭 {email} 的两步验证");
             Ok(())
         }
         ["backup"] => { println!("{}", backup::run(&cfg, backup::Kind::Hourly)?.display()); Ok(()) }

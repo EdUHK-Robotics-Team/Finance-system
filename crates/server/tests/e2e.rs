@@ -339,6 +339,92 @@ fn full_workflow() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// 与验证器相同的算法，用来扮演手机。
+fn phone(secret: &str, step: i64) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let (mut key, mut acc, mut bits) = (vec![], 0u32, 0);
+    for c in secret.chars() {
+        acc = acc << 5 | "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".find(c).unwrap() as u32;
+        bits += 5;
+        if bits >= 8 { bits -= 8; key.push((acc >> bits) as u8); acc &= (1 << bits) - 1; }
+    }
+    let mut m = Hmac::<sha1::Sha1>::new_from_slice(&key).unwrap();
+    m.update(&step.to_be_bytes());
+    let h = m.finalize().into_bytes();
+    let o = (h[19] & 15) as usize;
+    format!("{:06}", (u32::from_be_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]]) & 0x7fff_ffff) % 1_000_000)
+}
+
+#[test]
+#[allow(clippy::result_large_err)]
+fn console_two_step_login() {
+    let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
+    let fx = fake_hsbc(Arc::new(Mutex::new(true)));
+    run(&dir, &["add-user", "adm@s.eduhk.hk", "Ada Wong", "admin"]);
+    let s = start(dir.clone(), Arc::new(Mutex::new(true)), fx);
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
+    // 返回（状态码，跳转地址，cookie，正文）
+    let go = |method: &str, path: &str, cookie: &str, form: &[(&str, &str)]| -> (u16, String, String, String) {
+        let r = agent.request(method, &format!("{}{path}", s.admin)).set("Origin", &s.admin).set("Cookie", cookie);
+        let r = match if method == "GET" { r.call() } else { r.send_form(form) } { Ok(r) | Err(ureq::Error::Status(_, r)) => r, Err(e) => panic!("{e}") };
+        let h = |n: &str| r.header(n).unwrap_or("").split(';').next().unwrap().to_string();
+        (r.status(), h("location"), h("set-cookie"), r.into_string().unwrap())
+    };
+    let first = || go("POST", "/login", "", &[("token", &run(&dir, &["admin-token", "adm@s.eduhk.hk"]))]);
+
+    let (_, to, admin, _) = first();
+    let (_, _, other, _) = first();
+    assert_eq!(to, "/", "没开启时直接进入");
+    assert_eq!(go("GET", "/2fa/setup", "", &[]).0, 401);
+    assert_eq!(go("POST", "/2fa/do", &admin, &[("do", "start")]).1, "/2fa/setup");
+    let html = go("GET", "/2fa/setup", &admin, &[]).3;
+    assert!(html.contains("<svg") && html.contains("otpauth://totp/"));
+    let secret = html.split("secret=").nth(1).unwrap()[..32].to_string();
+    assert!(go("POST", "/2fa/do", &admin, &[("do", "enable"), ("code", "12345")]).1.starts_with("/2fa/setup?msg="));
+    assert_eq!(first().1, "/", "没确认之前不能把人锁在外面");
+    // 靠近周期边界时，计算和提交可能落在相邻周期，服务端前后各容许一个
+    let step = chrono::Utc::now().timestamp() / 30;
+    let (c, _, _, html) = go("POST", "/2fa/do", &admin, &[("do", "enable"), ("code", &phone(&secret, step))]);
+    assert_eq!(c, 200);
+    assert!(html.contains("download=\"finance-recovery-codes.txt\""));
+    let codes: Vec<String> = html.split("line-height:1.8\">").nth(1).unwrap().split("</pre>").next().unwrap().lines().map(Into::into).collect();
+    assert_eq!(codes.len(), 10);
+    assert_eq!(go("GET", "/2fa/setup", &admin, &[]).1, "/", "开启后不再显示密钥");
+    assert!(go("GET", "/", &admin, &[]).3.contains("adm@s.eduhk.hk"));
+    assert!(!go("GET", "/", &other, &[]).3.contains("adm@s.eduhk.hk"), "其他会话要退出");
+
+    // 只过第一步进不去
+    let (_, to, half, _) = first();
+    assert_eq!(to, "/2fa");
+    let stolen = half.replace("admin2fa=", "admin=");
+    for c in [&half, &stolen] { assert!(!go("GET", "/", c, &[]).3.contains("adm@s.eduhk.hk")); }
+    assert_eq!(go("POST", "/export", &stolen, &[]).0, 401);
+    assert!(go("POST", "/2fa", &half, &[("code", &phone(&secret, step))]).1.starts_with("/2fa?msg="), "用过的动态码");
+    let (_, to, admin, _) = go("POST", "/2fa", &half, &[("code", &phone(&secret, step + 1))]);
+    assert_eq!(to, "/");
+    assert!(go("GET", "/", &admin, &[]).3.contains("adm@s.eduhk.hk"));
+    assert_eq!(go("POST", "/2fa", &half, &[("code", &codes[0])]).1, "/", "第一步的凭据只能用一次");
+    assert!(go("GET", "/", &admin, &[]).3.contains("剩余 <span class=ok>10</span>"));
+
+    // 恢复码
+    let half = first().2;
+    assert!(go("POST", "/2fa", &half, &[("code", &codes[0])]).2.starts_with("admin="));
+    let half = first().2;
+    assert!(go("POST", "/2fa", &half, &[("code", &codes[0])]).1.starts_with("/2fa?msg="), "恢复码只能用一次");
+    // 关闭要再核对
+    assert!(go("POST", "/2fa/do", &admin, &[("do", "off"), ("code", "")]).1.contains("msg="));
+    assert_eq!(first().1, "/2fa");
+    // 连续猜测会被拦下，连正确的恢复码也要等
+    for _ in 0..10 { go("POST", "/2fa", &half, &[("code", "000000")]); }
+    assert!(go("POST", "/2fa", &half, &[("code", &codes[1])]).2.is_empty());
+
+    // 手机和恢复码都丢了：在服务器上关闭
+    run(&dir, &["reset-2fa", "adm@s.eduhk.hk"]);
+    assert_eq!(first().1, "/");
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// 升级前留下的备份，升级后仍要能恢复。
 #[test]
 fn restores_backup_from_older_version() {
