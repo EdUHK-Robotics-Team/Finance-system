@@ -5,6 +5,8 @@ umask 022
 cd "$(dirname "$0")/.."
 BIN=${1:-target/release/eduhk-finance}
 VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+# Debian 认为 0.3.0-rc.1 比 0.3.0 新，正式版会变成降级；写成 ~ 才排在正式版之前。文件名保持原样。
+DEBVER=$(echo "$VER" | sed 's/-/~/')
 ARCH=$(dpkg --print-architecture)
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT; chmod 755 "$D"
 install -Dm755 "$BIN" "$D/usr/bin/eduhk-finance"
@@ -25,7 +27,7 @@ StartupWMClass=eduhk-finance
 X
 cat > "$D/DEBIAN/control" <<X
 Package: eduhk-finance
-Version: $VER
+Version: $DEBVER
 Architecture: $ARCH
 Maintainer: EdUHK Robotics Team <robotics@eduhk.hk>
 Depends: libc6, libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcursor1, libxi6, libxrandr2, xdg-utils, xdg-desktop-portal-gtk | xdg-desktop-portal-backend | zenity

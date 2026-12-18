@@ -1,7 +1,8 @@
 //! 欢迎页、新手引导、软件设定与团队设定。
-use crate::{lang::{self, t}, theme::*, ui::{App, Page}};
+use crate::{lang::{self, t}, net::Cmd, theme::*, ui::{App, Page}};
 use eframe::egui::{self, *};
 use finance_core::*;
+use finance_secret::place;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,7 @@ pub enum Look { System, Light, Dark }
 pub struct Prefs {
     pub trad: bool,
     pub look: Look,
-    /// 已看过欢迎页。
+    /// 已看过欢迎页。现在由“有没有选过存放位置”决定，保留它是为了退回旧版时不用重看。
     pub welcomed: bool,
     /// 已看过新手引导。
     pub toured: bool,
@@ -33,7 +34,36 @@ impl Prefs {
     }
 }
 
-fn step(ui: &mut Ui, n: usize, title: &str, text: &str) {
+/// 语言与外观；返回有没有改动。
+pub fn appearance(ui: &mut Ui, p: &mut Prefs) -> bool {
+    let before = (p.trad, p.look);
+    Grid::new("appearance").num_columns(2).spacing(vec2(18.0, 10.0)).show(ui, |ui| {
+        ui.label(muted(t!("语言")));
+        ui.horizontal(|ui| {
+            // 语言名称固定用各自的写法。
+            ui.selectable_value(&mut p.trad, false, "简体中文");
+            ui.selectable_value(&mut p.trad, true, "繁體中文");
+        });
+        ui.end_row();
+        ui.label(muted(t!("外观")));
+        ui.horizontal(|ui| for (v, s) in [(Look::System, with(icon::DESKTOP, t!("跟随系统"))), (Look::Light, with(icon::SUN, t!("日间"))), (Look::Dark, with(icon::MOON, t!("夜间")))] { ui.selectable_value(&mut p.look, v, s); });
+        ui.end_row();
+    });
+    before != (p.trad, p.look)
+}
+
+pub fn team_logo(ctx: &Context) -> Option<TextureHandle> { texture(ctx, "logo", include_bytes!("../assets/team-logo-medium.png"), 600) }
+/// 队徽是深色的，夜间垫浅色底板，不改动队徽本身。
+pub fn show_logo(ui: &mut Ui, l: &Option<TextureHandle>) {
+    let Some(l) = l else { return };
+    let size = l.size_vec2() * (230.0 / l.size_vec2().x);
+    let pad = if dark() { 14.0 } else { 0.0 };
+    let (r, _) = ui.allocate_exact_size(size + Vec2::splat(pad * 2.0), Sense::hover());
+    if dark() { ui.painter().rect_filled(r, 14, Color32::from_rgb(236, 241, 238)); }
+    Image::new(l).paint_at(ui, r.shrink(pad));
+}
+
+pub fn step(ui: &mut Ui, n: usize, title: &str, text: &str) {
     ui.horizontal_top(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
         ui.painter().circle_filled(r.center(), 13.0, pal().mint_soft);
@@ -55,54 +85,8 @@ impl App {
         if let Err(e) = r { self.toast(t!("设定没有保存：{e}"), true); }
     }
 
-    /// 语言与外观，点一下立即生效。
     pub fn appearance(&mut self, ui: &mut Ui) {
-        let (trad, look) = (self.prefs.trad, self.prefs.look);
-        Grid::new("appearance").num_columns(2).spacing(vec2(18.0, 10.0)).show(ui, |ui| {
-            ui.label(muted(t!("语言")));
-            ui.horizontal(|ui| {
-                // 语言名称固定用各自的写法。
-                ui.selectable_value(&mut self.prefs.trad, false, "简体中文");
-                ui.selectable_value(&mut self.prefs.trad, true, "繁體中文");
-            });
-            ui.end_row();
-            ui.label(muted(t!("外观")));
-            ui.horizontal(|ui| for (v, s) in [(Look::System, with(icon::DESKTOP, t!("跟随系统"))), (Look::Light, with(icon::SUN, t!("日间"))), (Look::Dark, with(icon::MOON, t!("夜间")))] { ui.selectable_value(&mut self.prefs.look, v, s); });
-            ui.end_row();
-        });
-        if (trad, look) != (self.prefs.trad, self.prefs.look) { let ctx = ui.ctx().clone(); self.save_prefs(&ctx); }
-    }
-
-    /// 队徽是深色的，夜间垫浅色底板，不改动队徽本身。
-    pub fn team_logo(&self, ui: &mut Ui) {
-        let Some(l) = &self.logo else { return };
-        let size = l.size_vec2() * (230.0 / l.size_vec2().x);
-        let pad = if dark() { 14.0 } else { 0.0 };
-        let (r, _) = ui.allocate_exact_size(size + Vec2::splat(pad * 2.0), Sense::hover());
-        if dark() { ui.painter().rect_filled(r, 14, Color32::from_rgb(236, 241, 238)); }
-        Image::new(l).paint_at(ui, r.shrink(pad));
-    }
-
-    pub fn welcome(&mut self, ctx: &Context) {
-        CentralPanel::default().frame(Frame::new().fill(pal().bg)).show(ctx, |ui| ui.vertical_centered(|ui| {
-            ui.add_space((ui.available_height() * 0.5 - 285.0).max(16.0));
-            ui.set_max_width(500.0);
-            Frame::new().fill(pal().card).stroke(Stroke::new(1.0_f32, pal().line)).corner_radius(20).inner_margin(32).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                self.team_logo(ui);
-                ui.add_space(14.0);
-                ui.label(strong(t!("欢迎使用财务系统"), 24.0));
-                ui.add_space(10.0);
-                ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    self.appearance(ui);
-                    ui.add_space(12.0);
-                    step(ui, 1, t!("填写服务器地址"), t!("地址由管理员提供，只需填一次。"));
-                    step(ui, 2, t!("用 Google 账号登录"), t!("使用你告诉管理员的那个邮箱。没有加入名单会无法登录。"));
-                    step(ui, 3, t!("看一遍一分钟引导"), t!("登录后自动打开，以后可以在“软件设定”里重看。"));
-                });
-                if primary(ui, t!("    开始使用    ")).clicked() { self.prefs.welcomed = true; self.save_prefs(ctx); }
-            });
-        }));
+        if appearance(ui, &mut self.prefs) { let ctx = ui.ctx().clone(); self.save_prefs(&ctx); }
     }
 
     pub fn new_dialog(&mut self, ctx: &Context) {
@@ -158,6 +142,24 @@ impl App {
                     }
                 });
                 if danger(ui, &with(icon::SIGN_OUT, t!("退出登录"))).clicked() { self.confirm_logout = true; }
+            });
+            card(ui, |ui| {
+                heading(ui, icon::FOLDER_OPEN, t!("本机资料"));
+                let dir = self.store.lock().unwrap().dir().to_path_buf();
+                ui.label(dir.display().to_string());
+                ui.label(muted(t!("草稿、已下载的申请和凭证图片都在这个文件夹里。导出的文件每次由你选择位置。")));
+                ui.horizontal(|ui| {
+                    if ui.button(with(icon::FOLDER_OPEN, t!("打开文件夹"))).clicked() { let _ = open::that_detached(&dir); }
+                    if place::forced().is_none() && ui.button(with(icon::PENCIL_SIMPLE, t!("更改位置…"))).clicked() {
+                        if let Some(d) = rfd::FileDialog::new().set_title(t!("选择存放位置")).pick_folder() {
+                            let to = place::inside(&d);
+                            if place::looks_synced(&to) { self.toast(t!("不能放在云盘里：同步可能损坏资料，也会把凭证传出去"), true); }
+                            else if to != dir { self.send(Cmd::Relocate(to)); }
+                        }
+                    }
+                    if danger(ui, &with(icon::TRASH, t!("清除本机资料…"))).clicked() { self.confirm_purge = true; }
+                });
+                ui.label(muted(t!("卸载程序不会删除这些资料。不再使用这台电脑时，请先在这里清除。")));
             });
             card(ui, |ui| {
                 heading(ui, icon::QUESTION, t!("帮助"));

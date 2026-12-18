@@ -18,4 +18,3 @@ serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
 uuid.workspace = true
-dirs = "6"

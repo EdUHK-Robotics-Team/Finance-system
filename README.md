@@ -7,7 +7,7 @@
 | `crates/core` | 两端共用的规则：编号、状态机、汇率折算、BOM 解析、凭证压缩、PDF / Excel / FO 表导出 |
 | `crates/server` | API、SQLite 数据库、Google 登录、汇率抓取、备份、管理控制台 |
 | `crates/client` | 桌面客户端 |
-| `crates/secret` | 用系统钥匙串保存登录令牌 |
+| `crates/secret` | 用系统钥匙串保存登录令牌；记住本机资料放在哪里 |
 | `crates/i18n`、`crates/i18n-macro` | 界面文字简转繁；改了界面文字后运行 `tools/update-s2hk.py`，漏了测试会报错 |
 | `crates/cli` | 供 AI 助手调用的命令行接口 `eduhk-finance-cli` |
 | `deploy` | Dockerfile、compose、环境变量样例 |
@@ -29,12 +29,13 @@ cargo run -p finance-server -- client-token you@example.com  # 未配置 Google 
 cargo run -p finance-client
 ```
 
-同一台电脑测试多个账号时，用 `FINANCE_DATA_DIR` 给每个客户端指定不同的缓存目录。
+同一台电脑测试多个账号时，用 `FINANCE_DATA_DIR` 给每个客户端指定不同的资料文件夹；设置后不会出现首次选择位置的画面。
 
 ## 打包
 
 - Debian：`cargo build --release -p finance-client -p finance-cli && packaging/build-deb.sh`
 - macOS 通用版（Apple Silicon + Intel）：`packaging/build-macos.sh`，需要 Rust 和 Xcode Command Line Tools（`xcode-select --install`）。DMG 打开后是带队徽和拖拽指引的安装窗口，背景图与布局在 `packaging/macos/`
+- Windows：在 Linux 上运行 `packaging/build-msi.sh <放 exe 的文件夹>` 生成 MSI，需要 `apt install wixl msitools imagemagick`（Debian 13）。界面和文件清单在 `packaging/windows/`
 - 全部平台：推送 `v0.2.0` 这样的版本号标签后，由 GitHub 的 `release` 工作流检查并生成草稿 Release。编译时设置 `FINANCE_SERVER_URL` 可预填服务器地址。
 
 安装包没有购买代码签名证书。首次打开时，macOS 需要在“系统设置 → 隐私与安全性”中允许，Windows 需要在 SmartScreen 中选择“仍要运行”。

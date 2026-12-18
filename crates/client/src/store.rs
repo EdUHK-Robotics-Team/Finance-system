@@ -1,6 +1,7 @@
 //! 本地 SQLite 缓存：离线可读、草稿离线可写、待上传队列。
-use anyhow::Result;
+use anyhow::{Context, Result};
 use finance_core::*;
+use finance_secret::place::{self, DB};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
@@ -23,13 +24,26 @@ pub fn sha256(b: &[u8]) -> String {
 
 pub struct Pending { pub id: String, pub payment: String, pub kind: EvidenceKind, pub jpeg: Vec<u8> }
 
+fn remove_db(dir: &Path) -> bool {
+    for f in [DB, "cache.db-wal", "cache.db-shm", "cache.db-journal"] { let _ = std::fs::remove_file(dir.join(f)); }
+    !dir.join(DB).exists()
+}
+/// 删除资料和钥匙串条目；文件夹里有别的东西时保留文件夹。
+fn erase(dir: &Path) -> bool {
+    // 钥匙串条目以文件夹的真实路径为名，必须在删除文件夹之前处理。
+    finance_secret::delete(dir);
+    let gone = remove_db(dir);
+    let _ = std::fs::remove_dir(dir);
+    gone
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let mut c = Connection::open(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).context("这个位置不能设为只有你能读取，请换一个位置")?;
         }
         c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -65,6 +79,54 @@ impl Store {
         Ok(s)
     }
     pub fn token(&self) -> Option<String> { self.token.clone() }
+    pub fn dir(&self) -> &Path { &self.dir }
+    /// 搬家或清除前必须是唯一的使用者：另一个窗口会继续写旧文件，那些草稿就丢了。
+    fn alone(&self) -> Result<()> {
+        // 有别的连接时，SQLite 不允许退出 WAL 模式。
+        let mode = self.c.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0));
+        anyhow::ensure!(mode.is_ok_and(|m| m == "delete"), "资料正在被另一个窗口使用，请关闭后重试");
+        Ok(())
+    }
+    /// 把全部资料搬到新文件夹。先复制并核对，记住新位置（commit）之后才删旧的；中途失败时旧位置照常可用。
+    /// 返回没能删掉的旧文件夹。
+    pub fn relocate(&mut self, to: &Path, commit: impl FnOnce() -> Result<()>) -> Result<Option<PathBuf>> {
+        let file = to.join(DB);
+        anyhow::ensure!(!file.exists(), "那里已经有一份财务系统的资料，请选择别的位置");
+        let fresh = !to.exists();
+        let r = self.alone().and_then(|()| self.copy_to(to, &file)).and_then(|new| { commit()?; Ok(new) });
+        match r {
+            Ok(new) => {
+                let old = std::mem::replace(self, new);
+                let dir = old.dir.clone();
+                drop(old);
+                Ok((!erase(&dir)).then_some(dir))
+            }
+            Err(e) => {
+                if fresh { erase(to); } else { remove_db(to); }
+                let _ = self.c.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()));
+                Err(e)
+            }
+        }
+    }
+    fn copy_to(&self, to: &Path, file: &Path) -> Result<Store> {
+        place::create(to)?;
+        self.c.execute("VACUUM INTO ?1", [file.to_str().context("文件夹名称含有无法识别的字符")?])?;
+        let mut new = Store::open(file)?;
+        let count = |c: &Connection| -> rusqlite::Result<Vec<i64>> {
+            ["payments", "pending", "blobs", "sent", "stash_payments", "stash_pending"].iter().map(|t| c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))).collect()
+        };
+        let sound: String = new.c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        anyhow::ensure!(sound == "ok" && count(&self.c)? == count(&new.c)?, "复制后的资料不完整，没有更改位置");
+        if let Some(t) = &self.token { new.set_token(t)?; }
+        Ok(new)
+    }
+    /// 删除这台电脑上的全部资料，包括钥匙串里的令牌。之后程序必须退出。返回没能删掉的文件夹。
+    pub fn destroy(&mut self) -> Result<Option<PathBuf>> {
+        self.alone()?;
+        self.c = Connection::open_in_memory()?;
+        self.token = None;
+        Ok((!erase(&self.dir)).then(|| self.dir.clone()))
+    }
     fn set_token(&mut self, t: &str) -> Result<()> {
         self.keychain = finance_secret::set(&self.dir, t);
         if self.keychain {
@@ -329,6 +391,44 @@ mod tests {
         Connection::open(&path).unwrap().pragma_update(None, "user_version", VERSION + 1).unwrap();
         assert!(Store::open(&path).is_err());
         assert_eq!(Connection::open(&path).unwrap().query_row("SELECT count(*) FROM payments", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
+    /// 搬家：草稿、待上传图片、暂存的另一账号内容和登录都要带过去，旧位置不留文件；失败时原样可用。
+    #[test]
+    fn moving_keeps_everything_and_cleans_up() {
+        std::env::set_var("FINANCE_NO_KEYCHAIN", "1");
+        let root = std::env::temp_dir().join(format!("fin-move-{}", uuid::Uuid::new_v4()));
+        let (a, b, c) = (root.join("a"), root.join("b"), root.join("c"));
+        place::create(&a).unwrap();
+        let mut s = Store::open(&a.join(DB)).unwrap();
+        s.sign_in("https://a.b", &user("other@x.hk"), "t0").unwrap();
+        s.save_local(&p()).unwrap();
+        s.sign_in("https://a.b", &user("a@x.hk"), "t1").unwrap();
+        s.save_local(&p()).unwrap();
+        s.add_pending("a", EvidenceKind::Photo, b"jpg").unwrap();
+
+        assert!(s.relocate(&b, || anyhow::bail!("记不住位置")).is_err());
+        assert!(!b.exists() && s.dir() == a);
+        let second = Connection::open(a.join(DB)).unwrap();
+        second.query_row("SELECT count(*) FROM kv", [], |r| r.get::<_, i64>(0)).unwrap();
+        s.c.pragma_update(None, "busy_timeout", 50).unwrap();
+        assert!(s.relocate(&b, || Ok(())).is_err(), "另一个窗口开着时不能搬");
+        drop(second);
+        std::fs::create_dir_all(&c).unwrap();
+        std::fs::write(c.join(DB), "别人的").unwrap();
+        assert!(s.relocate(&c, || Ok(())).is_err());
+        assert_eq!(std::fs::read_to_string(c.join(DB)).unwrap(), "别人的");
+        s.add_pending("a", EvidenceKind::Photo, b"jpg2").unwrap();
+
+        assert_eq!(s.relocate(&b, || Ok(())).unwrap(), None);
+        assert!(!a.exists(), "旧位置不留东西");
+        drop(s);
+        let mut s = Store::open(&b.join(DB)).unwrap();
+        assert_eq!((s.payments().unwrap().len(), s.pending().unwrap().len(), s.token().as_deref()), (1, 2, Some("t1")));
+        assert_eq!(s.c.query_row("SELECT count(*) FROM stash_payments", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        std::fs::write(b.join("我的笔记.txt"), "").unwrap();
+        assert_eq!(s.destroy().unwrap(), None);
+        assert_eq!(std::fs::read_dir(&b).unwrap().count(), 1, "只删自己的文件");
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn newer_server_version_never_overwrites_unsent_edits() {

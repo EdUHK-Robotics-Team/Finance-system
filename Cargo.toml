@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/server", "crates/client", "crates/cli", "crates/i18n", "crates/i18n-macro", "crates/secret"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.0-rc.1"
 edition = "2021"
 
 [workspace.dependencies]
@@ -26,6 +26,7 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 2
 [profile.release]
-lto = "thin"
+# 安装包要小：完整 LTO 比 thin 小约一成，只是发布时编译慢一些。
+lto = "fat"
 strip = true
-codegen-units = 4
+codegen-units = 1

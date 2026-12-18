@@ -1347,11 +1347,10 @@ dependencies = [
 
 [[package]]
 name = "finance-cli"
-version = "0.3.0"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "chrono",
- "dirs",
  "finance-core",
  "finance-secret",
  "rusqlite",
@@ -1364,12 +1363,11 @@ dependencies = [
 
 [[package]]
 name = "finance-client"
-version = "0.3.0"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "base64",
  "chrono",
- "dirs",
  "eframe",
  "egui-phosphor",
  "egui_extras",
@@ -1394,7 +1392,7 @@ dependencies = [
 
 [[package]]
 name = "finance-core"
-version = "0.3.0"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "calamine",
@@ -1412,25 +1410,26 @@ dependencies = [
 
 [[package]]
 name = "finance-i18n"
-version = "0.3.0"
+version = "0.3.0-rc.1"
 
 [[package]]
 name = "finance-i18n-macro"
-version = "0.3.0"
+version = "0.3.0-rc.1"
 dependencies = [
  "finance-i18n",
 ]
 
 [[package]]
 name = "finance-secret"
-version = "0.3.0"
+version = "0.3.0-rc.1"
 dependencies = [
+ "dirs",
  "keyring",
 ]
 
 [[package]]
 name = "finance-server"
-version = "0.3.0"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "axum",

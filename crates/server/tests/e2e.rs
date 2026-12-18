@@ -5,6 +5,28 @@ use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener, path::{Path, 
 
 const BIN: &str = env!("CARGO_BIN_EXE_finance-server");
 
+const ADMIN: &str = "admin@example.edu";
+
+// 本机可用指定邮箱验证名单；CI 和其他开发者不需要个人资料。
+fn test_emails() -> [String; 3] {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/accounts.local");
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let mut lines = text.lines().map(str::trim);
+            let emails = std::array::from_fn(|_| {
+                let value = lines.next().expect("测试名单应依次填写申请人、测试账号和团队邮箱");
+                assert!(value.contains('@'), "测试邮箱格式不正确");
+                value.to_owned()
+            });
+            assert!(lines.next().is_none(), "测试名单只需三行");
+            emails
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+            ["steven@example.edu", "testing@example.edu", "finance@example.edu"].map(String::from),
+        Err(e) => panic!("无法读取本机测试名单：{e}"),
+    }
+}
+
 struct Server { child: Child, api: String, admin: String, dir: PathBuf, fx_up: Arc<Mutex<bool>>, fx_url: String }
 impl Drop for Server { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
 
@@ -85,14 +107,15 @@ fn jpg(n: u8) -> Vec<u8> {
 #[test]
 #[allow(clippy::result_large_err)]
 fn full_workflow() {
+    let [steven_email, testing_email, team_email] = test_emails();
     let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
     let up = Arc::new(Mutex::new(false));
     let fx = fake_hsbc(up.clone());
-    run(&dir, &["add-user", "ste@s.eduhk.hk", "Stephen Zhang"]);
-    run(&dir, &["add-user", "fin@s.eduhk.hk", "Fiona Chan", "finance"]);
-    run(&dir, &["add-user", "bob@s.eduhk.hk", "Bob Lee"]);
-    run(&dir, &["add-user", "adm@s.eduhk.hk", "Ada Wong", "admin"]);
-    let [ste, fin, bob] = ["ste", "fin", "bob"].map(|u| run(&dir, &["client-token", &format!("{u}@s.eduhk.hk")]));
+    run(&dir, &["add-user", &steven_email, "Steven Zhang"]);
+    run(&dir, &["add-user", &team_email, "EdUHK Robotics Team", "finance"]);
+    run(&dir, &["add-user", &testing_email, "Testing Acc"]);
+    run(&dir, &["add-user", ADMIN, "Test Admin", "admin"]);
+    let [ste, fin, testing] = [&steven_email, &team_email, &testing_email].map(|email| run(&dir, &["client-token", email]));
     let s = start(dir, up, fx);
     let sync = |t: &str, since: i64| -> SyncResponse { let (c, v) = req(&s, t, "GET", &format!("/api/sync?since={since}"), None); assert_eq!(c, 200, "{v}"); serde_json::from_value(v).unwrap() };
 
@@ -101,7 +124,12 @@ fn full_workflow() {
     // 汇率不可用：所有人都能看到提醒
     let r = sync(&ste, 0);
     assert!(r.fx_alert.unwrap().contains("1.13"));
-    assert!(sync(&bob, 0).fx_alert.is_some());
+    let other = sync(&testing, 0);
+    assert!(other.fx_alert.is_some());
+    assert_eq!(r.me.name, "Steven Zhang");
+    assert_eq!(other.me.name, "Testing Acc");
+    assert_ne!(r.me.id, other.me.id);
+    assert!(!other.me.is_admin && !other.me.is_finance);
 
     // 报销草稿 → 提交 → 待补凭证，用 Fallback 锁定
     let d = draft(Kind::Reimburse);
@@ -113,7 +141,7 @@ fn full_workflow() {
     let p = pay(v);
     assert_eq!((p.status, p.seq, p.rate, p.version), (Status::Draft, None, None, 1), "服务端字段不可伪造");
     assert!(sync(&fin, 0).payments.is_empty(), "草稿对财务不可见");
-    assert_eq!(req(&s, &bob, "PUT", &path, Some(json!(p))).0, 403);
+    assert_eq!(req(&s, &testing, "PUT", &path, Some(json!(p))).0, 403);
     let stale = p.clone();
     let (c, v) = act(&s, &ste, &p, Action::Submit, "");
     assert_eq!(c, 200, "{v}");
@@ -125,7 +153,7 @@ fn full_workflow() {
 
     // 凭证：缺一不可，旁人不可见
     assert_eq!(upload(&s, &ste, &p, EvidenceKind::Photo, b"GIF89a").0, 422);
-    assert_eq!(upload(&s, &bob, &p, EvidenceKind::Photo, &jpg(3)).0, 404);
+    assert_eq!(upload(&s, &testing, &p, EvidenceKind::Photo, &jpg(3)).0, 404);
     assert_eq!(upload(&s, &ste, &p, EvidenceKind::Photo, &[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]).0, 422, "只有文件头的假图片");
     assert_eq!(upload(&s, &ste, &p, EvidenceKind::Photo, &jpg(3)[..400]).0, 422, "截断的图片");
     assert_eq!(upload(&s, &ste, &p, EvidenceKind::Delivered, &jpg(1)).0, 200);
@@ -138,7 +166,7 @@ fn full_workflow() {
     assert!(v["error"].as_str().unwrap().contains("实物照片"));
     let p = pay(upload(&s, &ste, &p, EvidenceKind::Photo, &jpg(3)).1);
     let ev = format!("/api/evidence/{}", p.evidence[0].id);
-    assert_eq!(req(&s, &bob, "GET", &ev, None).0, 404);
+    assert_eq!(req(&s, &testing, "GET", &ev, None).0, 404);
     assert_eq!(req(&s, &fin, "GET", &ev, None).0, 200);
     let p = pay(act(&s, &ste, &p, Action::Submit, "").1);
     assert_eq!(p.status, Status::FinalReview);
@@ -155,7 +183,7 @@ fn full_workflow() {
 
     // 审批
     assert_eq!(act(&s, &ste, &p, Action::Approve, "").0, 422);
-    assert_eq!(act(&s, &bob, &p, Action::Approve, "").0, 404);
+    assert_eq!(act(&s, &testing, &p, Action::Approve, "").0, 404);
     let p = pay(act(&s, &fin, &p, Action::Approve, "").1);
     assert_eq!(p.status, Status::Approved);
     assert_eq!(upload(&s, &ste, &p, EvidenceKind::Photo, &jpg(3)).0, 422, "通过后凭证冻结");
@@ -227,7 +255,7 @@ fn full_workflow() {
     // 别人不能用相同的 ID 覆盖已有申请
     let mut clash = draft(Kind::Reimburse);
     clash.id = p.id.clone();
-    assert_eq!(req(&s, &bob, "PUT", &format!("/api/payments/{}", p.id), Some(json!(clash))).0, 403);
+    assert_eq!(req(&s, &testing, "PUT", &format!("/api/payments/{}", p.id), Some(json!(clash))).0, 403);
 
     // 每次上传后自动备份，且只保留最近 2 份上传备份
     let uploads = || -> Vec<String> {
@@ -238,7 +266,7 @@ fn full_workflow() {
     for _ in 0..3 {
         let last = uploads().pop();
         let x = draft(Kind::Reimburse);
-        assert_eq!(req(&s, &bob, "PUT", &format!("/api/payments/{}", x.id), Some(json!(x))).0, 200);
+        assert_eq!(req(&s, &testing, "PUT", &format!("/api/payments/{}", x.id), Some(json!(x))).0, 200);
         let mut saved = false;
         for _ in 0..100 {
             std::thread::sleep(Duration::from_millis(100));
@@ -281,7 +309,7 @@ fn full_workflow() {
     assert_eq!(act(&s, &fin, &new, Action::MarkPaid, "").0, 409);
 
     // 管理控制台
-    let jar = run(&s.dir, &["admin-token", "adm@s.eduhk.hk"]);
+    let jar = run(&s.dir, &["admin-token", ADMIN]);
     let agent = ureq::AgentBuilder::new().redirects(0).build();
     let login = |origin: &str, tok: &str| agent.post(&format!("{}/login", s.admin)).set("Origin", origin).send_form(&[("token", tok)]);
     assert_eq!(login("http://evil.example", &jar).unwrap_err().into_response().unwrap().status(), 403);
@@ -289,15 +317,15 @@ fn full_workflow() {
     let cookie = r.header("set-cookie").unwrap().split(';').next().unwrap().to_string();
     assert!(login(&s.admin, &jar).is_err(), "口令只能用一次");
     let home = agent.get(&format!("{}/", s.admin)).call().unwrap().into_string().unwrap();
-    assert!(!home.contains("ste@s.eduhk.hk"));
+    assert!(!home.contains(&steven_email));
     let home = agent.get(&format!("{}/", s.admin)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
-    assert!(home.contains("ste@s.eduhk.hk"));
-    let r = agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(&[("do", "import"), ("csv", "new@s.eduhk.hk,Steven Zhang\n")]).unwrap();
+    assert!(home.contains(&steven_email));
+    let r = agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(&[("do", "import"), ("csv", "new@example.edu,Stella Zhou\n")]).unwrap();
     assert_eq!(r.status(), 303);
     assert!(agent.get(&format!("{}/", s.admin)).set("Cookie", &cookie).call().unwrap().into_string().unwrap().contains("value=\"STZ\""));
     // 改缩写：已有编号一起改用新缩写，序号不变
     let (id, old) = (sync(&ste, 0).me.id.to_string(), done.code().unwrap());
-    assert_eq!(agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(&[("do", "save"), ("id", &id), ("name", "Stephen Zhang"), ("abbr", "SZG")]).unwrap().status(), 303);
+    assert_eq!(agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(&[("do", "save"), ("id", &id), ("name", "Steven Zhang"), ("abbr", "SZG")]).unwrap().status(), 303);
     let r = sync(&ste, done.rev);
     assert_eq!(r.payments.iter().find(|p| p.id == done.id).unwrap().code().unwrap(), old.replace("-STE-", "-SZG-"));
 
@@ -326,7 +354,7 @@ fn full_workflow() {
     for (i, src) in [file.to_str().unwrap(), db.as_str()].into_iter().enumerate() {
         let d = s.dir.join(format!("restored{i}"));
         run(&d, &["restore", src]);
-        let t = run(&d, &["client-token", "ste@s.eduhk.hk"]);
+        let t = run(&d, &["client-token", &steven_email]);
         let s2 = start(d, up.clone(), url.clone());
         let after: SyncResponse = serde_json::from_value(req(&s2, &t, "GET", "/api/sync", None).1).unwrap();
         assert_eq!(after.payments, before.payments);
@@ -360,7 +388,7 @@ fn phone(secret: &str, step: i64) -> String {
 fn console_two_step_login() {
     let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
     let fx = fake_hsbc(Arc::new(Mutex::new(true)));
-    run(&dir, &["add-user", "adm@s.eduhk.hk", "Ada Wong", "admin"]);
+    run(&dir, &["add-user", ADMIN, "Test Admin", "admin"]);
     let s = start(dir.clone(), Arc::new(Mutex::new(true)), fx);
     let agent = ureq::AgentBuilder::new().redirects(0).build();
     // 返回（状态码，跳转地址，cookie，正文）
@@ -370,7 +398,7 @@ fn console_two_step_login() {
         let h = |n: &str| r.header(n).unwrap_or("").split(';').next().unwrap().to_string();
         (r.status(), h("location"), h("set-cookie"), r.into_string().unwrap())
     };
-    let first = || go("POST", "/login", "", &[("token", &run(&dir, &["admin-token", "adm@s.eduhk.hk"]))]);
+    let first = || go("POST", "/login", "", &[("token", &run(&dir, &["admin-token", ADMIN]))]);
 
     let (_, to, admin, _) = first();
     let (_, _, other, _) = first();
@@ -390,19 +418,19 @@ fn console_two_step_login() {
     let codes: Vec<String> = html.split("line-height:1.8\">").nth(1).unwrap().split("</pre>").next().unwrap().lines().map(Into::into).collect();
     assert_eq!(codes.len(), 10);
     assert_eq!(go("GET", "/2fa/setup", &admin, &[]).1, "/", "开启后不再显示密钥");
-    assert!(go("GET", "/", &admin, &[]).3.contains("adm@s.eduhk.hk"));
-    assert!(!go("GET", "/", &other, &[]).3.contains("adm@s.eduhk.hk"), "其他会话要退出");
+    assert!(go("GET", "/", &admin, &[]).3.contains(ADMIN));
+    assert!(!go("GET", "/", &other, &[]).3.contains(ADMIN), "其他会话要退出");
 
     // 只过第一步进不去
     let (_, to, half, _) = first();
     assert_eq!(to, "/2fa");
     let stolen = half.replace("admin2fa=", "admin=");
-    for c in [&half, &stolen] { assert!(!go("GET", "/", c, &[]).3.contains("adm@s.eduhk.hk")); }
+    for c in [&half, &stolen] { assert!(!go("GET", "/", c, &[]).3.contains(ADMIN)); }
     assert_eq!(go("POST", "/export", &stolen, &[]).0, 401);
     assert!(go("POST", "/2fa", &half, &[("code", &phone(&secret, step))]).1.starts_with("/2fa?msg="), "用过的动态码");
     let (_, to, admin, _) = go("POST", "/2fa", &half, &[("code", &phone(&secret, step + 1))]);
     assert_eq!(to, "/");
-    assert!(go("GET", "/", &admin, &[]).3.contains("adm@s.eduhk.hk"));
+    assert!(go("GET", "/", &admin, &[]).3.contains(ADMIN));
     assert_eq!(go("POST", "/2fa", &half, &[("code", &codes[0])]).1, "/", "第一步的凭据只能用一次");
     assert!(go("GET", "/", &admin, &[]).3.contains("剩余 <span class=ok>10</span>"));
 
@@ -419,7 +447,7 @@ fn console_two_step_login() {
     assert!(go("POST", "/2fa", &half, &[("code", &codes[1])]).2.is_empty());
 
     // 手机和恢复码都丢了：在服务器上关闭
-    run(&dir, &["reset-2fa", "adm@s.eduhk.hk"]);
+    run(&dir, &["reset-2fa", ADMIN]);
     assert_eq!(first().1, "/");
     drop(s);
     std::fs::remove_dir_all(dir).unwrap();
@@ -428,37 +456,38 @@ fn console_two_step_login() {
 /// 停用后旧登录永久失效；卡号在落库前只留后四位。
 #[test]
 fn disabled_logins_stay_dead_and_cards_are_trimmed() {
+    let [_, testing_email, _] = test_emails();
     let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
     let up = Arc::new(Mutex::new(true));
     let fx = fake_hsbc(up.clone());
-    run(&dir, &["add-user", "bob@s.eduhk.hk", "Bob Lee"]);
-    run(&dir, &["add-user", "adm@s.eduhk.hk", "Ada Wong", "admin"]);
-    let bob = run(&dir, &["client-token", "bob@s.eduhk.hk"]);
+    run(&dir, &["add-user", &testing_email, "Testing Acc"]);
+    run(&dir, &["add-user", ADMIN, "Test Admin", "admin"]);
+    let testing = run(&dir, &["client-token", &testing_email]);
     let s = start(dir.clone(), up, fx);
 
     let mut d = draft(Kind::Reimburse);
     (d.pay_method, d.card_no) = (PayMethod::Card, "0000 1111 2222 3456".into());
     let path = format!("/api/payments/{}", d.id);
-    let mut p = pay(req(&s, &bob, "PUT", &path, Some(json!(d))).1);
+    let mut p = pay(req(&s, &testing, "PUT", &path, Some(json!(d))).1);
     let first = p.card_no.clone();
     p.pay_method = PayMethod::AlipayHk;
-    let second = pay(req(&s, &bob, "PUT", &path, Some(json!(p))).1).card_no;
+    let second = pay(req(&s, &testing, "PUT", &path, Some(json!(p))).1).card_no;
 
-    let tok = run(&dir, &["admin-token", "adm@s.eduhk.hk"]);
+    let tok = run(&dir, &["admin-token", ADMIN]);
     let agent = ureq::AgentBuilder::new().redirects(0).build();
     let r = agent.post(&format!("{}/login", s.admin)).set("Origin", &s.admin).send_form(&[("token", &tok)]).unwrap();
     let cookie = r.header("set-cookie").unwrap().split(';').next().unwrap().to_string();
     let id = p.owner_id.to_string();
     let save = |extra: &[(&str, &str)]| {
-        let form: Vec<_> = [("do", "save"), ("id", id.as_str()), ("name", "Bob Lee"), ("abbr", "BOB")].into_iter().chain(extra.iter().copied()).collect();
+        let form: Vec<_> = [("do", "save"), ("id", id.as_str()), ("name", "Testing Acc"), ("abbr", "TES")].into_iter().chain(extra.iter().copied()).collect();
         assert_eq!(agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(&form).unwrap().status(), 303);
     };
     save(&[("finance", "on")]);
-    assert_eq!(req(&s, &bob, "GET", "/api/sync", None).0, 200, "改权限不影响登录");
+    assert_eq!(req(&s, &testing, "GET", "/api/sync", None).0, 200, "改权限不影响登录");
     save(&[("disabled", "on")]);
-    assert_eq!(req(&s, &bob, "GET", "/api/sync", None).0, 401);
+    assert_eq!(req(&s, &testing, "GET", "/api/sync", None).0, 401);
     save(&[]);
-    let revived = req(&s, &bob, "GET", "/api/sync", None).0;
+    let revived = req(&s, &testing, "GET", "/api/sync", None).0;
     assert_eq!((first.as_str(), second.as_str(), revived), ("3456", "", 401));
     drop(s);
     std::fs::remove_dir_all(dir).unwrap();
@@ -467,12 +496,13 @@ fn disabled_logins_stay_dead_and_cards_are_trimmed() {
 /// 简体、繁体、混写的标题，经服务器保存、同步和导出后都必须逐字不变。
 #[test]
 fn titles_keep_their_original_script() {
+    let [steven_email, _, _] = test_emails();
     const TITLES: [&str; 3] = ["304不锈钢内六角螺丝钉【包邮】 服务器机柜用", "304不鏽鋼內六角螺絲釘【包郵】 伺服器機櫃用", "台灣製 贴片电阻 滙豐/汇丰 裏里 后後"];
     let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
     let up = Arc::new(Mutex::new(true));
     let fx = fake_hsbc(up.clone());
-    run(&dir, &["add-user", "ste@s.eduhk.hk", "Stephen Zhang"]);
-    let ste = run(&dir, &["client-token", "ste@s.eduhk.hk"]);
+    run(&dir, &["add-user", &steven_email, "Steven Zhang"]);
+    let ste = run(&dir, &["client-token", &steven_email]);
     let s = start(dir.clone(), up, fx);
     let mut d = draft(Kind::Reimburse);
     let one = d.products[0].clone();
@@ -521,17 +551,18 @@ fn restores_backup_from_older_version() {
 #[test]
 #[allow(clippy::result_large_err)]
 fn abuse_and_failures_are_contained() {
+    let [steven_email, _, _] = test_emails();
     let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
     let up = Arc::new(Mutex::new(true));
     let fx = fake_hsbc(up.clone());
-    run(&dir, &["add-user", "ste@s.eduhk.hk", "Stephen Zhang"]);
-    run(&dir, &["add-user", "adm@s.eduhk.hk", "Ada Wong", "admin"]);
-    let ste = run(&dir, &["client-token", "ste@s.eduhk.hk"]);
+    run(&dir, &["add-user", &steven_email, "Steven Zhang"]);
+    run(&dir, &["add-user", ADMIN, "Test Admin", "admin"]);
+    let ste = run(&dir, &["client-token", &steven_email]);
     let s = start_with(dir.clone(), up, fx, &[("USER_QUOTA_MB", "1")]);
 
     // 一次性口令：并发提交也只有一个成功
     for _ in 0..4 {
-        let tok = run(&dir, &["admin-token", "adm@s.eduhk.hk"]);
+        let tok = run(&dir, &["admin-token", ADMIN]);
         let gate = std::sync::Barrier::new(5);
         let won: usize = std::thread::scope(|sc| {
             let h: Vec<_> = (0..5).map(|_| sc.spawn(|| {

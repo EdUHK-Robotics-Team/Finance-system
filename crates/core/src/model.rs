@@ -555,7 +555,7 @@ pub fn extract_url(s: &str) -> Option<String> {
     is_url(&url).then_some(url)
 }
 
-/// 由姓名生成三位缩写：Stephen Zhang → STE；被占用时依次尝试其他组合。
+/// 由姓名生成三位缩写：Steven Zhang → STE；被占用时依次尝试其他组合。
 pub fn make_abbr(name: &str, taken: &[String]) -> String {
     let words: Vec<String> = name.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty())
         .map(str::to_ascii_uppercase).collect();
@@ -889,8 +889,8 @@ mod tests {
     }
     #[test]
     fn abbreviations() {
-        assert_eq!(make_abbr("Stephen Zhang", &[]), "STE");
-        assert_eq!(make_abbr("Steven Zhang", &["STE".into()]), "STZ");
+        assert_eq!(make_abbr("Steven Zhang", &[]), "STE");
+        assert_eq!(make_abbr("Stella Zhou", &["STE".into()]), "STZ");
         assert_eq!(make_abbr("Li Wei", &[]), "LIW");
         assert_eq!(make_abbr("张三", &[]), "M1");
         assert_eq!(money(d("-1234567.5")), "-1,234,567.50");
