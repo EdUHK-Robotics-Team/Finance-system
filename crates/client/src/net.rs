@@ -513,6 +513,10 @@ mod tests {
         let mut notes: Vec<String> = w.store.lock().unwrap().payments().unwrap().into_iter().map(|x| x.0.note).collect();
         notes.sort();
         assert_eq!(notes, ["[冲突副本] 本机改的", "别的电脑改的"]);
+        // Windows 不能删除仍在使用的数据库，其他平台也要检查缓存已释放。
+        let cache = Arc::downgrade(&w.store);
+        drop(w);
+        assert!(cache.upgrade().is_none(), "清理测试目录前必须关闭 SQLite 缓存");
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// 同一个编号换了图片时，必须重新下载；内容与记录不符的不能显示，也不能缓存。
@@ -545,6 +549,9 @@ mod tests {
         w.store.lock().unwrap().set("server", "http://192.0.2.1").unwrap();
         assert_eq!(w.api().err().and_then(|e| code(&e)), Some(401));
         assert!(token_login("http://192.0.2.1", "t").is_err_and(|e| e.to_string() == insecure()));
+        let cache = Arc::downgrade(&w.store);
+        drop(w);
+        assert!(cache.upgrade().is_none(), "删除测试文件前必须关闭 SQLite 缓存");
         std::fs::remove_file(path).unwrap();
     }
     #[test]
