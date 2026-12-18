@@ -1338,7 +1338,7 @@ dependencies = [
 
 [[package]]
 name = "finance-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "finance-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "finance-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "calamine",
@@ -1402,25 +1402,25 @@ dependencies = [
 
 [[package]]
 name = "finance-i18n"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "finance-i18n-macro"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "finance-i18n",
 ]
 
 [[package]]
 name = "finance-secret"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "keyring",
 ]
 
 [[package]]
 name = "finance-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",

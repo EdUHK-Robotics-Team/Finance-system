@@ -12,6 +12,7 @@ fn sample(n_extra: usize) -> Vec<Payment> {
         Product { title: "M2006 电机".into(), url: "https://item.taobao.com/2".into(), skus: vec![sku("P36", 1, "1199")] },
     ];
     p.delivery_fee = "8".parse().unwrap();
+    p.category = Some("mech".into());
     p.adjustment = "-5".parse().unwrap();
     p.rate = Some("1.13".parse().unwrap());
     p.rate_source = RateSource::Fallback;
@@ -35,7 +36,10 @@ fn docx_and_xlsx() {
         zip::ZipArchive::new(std::io::Cursor::new(&docx)).unwrap().by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
         assert!(xml.contains(">34-delivery<") && xml.contains(">34-1.2<") && xml.contains("&lt;304&gt; &amp;"));
         assert_eq!(xml.matches("</w:tr>").count(), 3 + 34.max(ps.len() * 5));
-        let xlsx = excel::export(&ps).unwrap();
+        let xlsx = excel::export(&ps, &[Category { id: "mech".into(), name: "Mech 相关".into(), archived: true }]).unwrap();
+        let mut strings = String::new();
+        zip::ZipArchive::new(std::io::Cursor::new(&xlsx)).unwrap().by_name("xl/sharedStrings.xml").unwrap().read_to_string(&mut strings).unwrap();
+        assert!(strings.contains("Mech 相关"), "停用的领域仍要显示名称");
         if let Some(d) = &dir {
             std::fs::write(format!("{d}/{name}.docx"), docx).unwrap();
             std::fs::write(format!("{d}/{name}.xlsx"), xlsx).unwrap();

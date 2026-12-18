@@ -1,5 +1,5 @@
 //! Excel 导出：逐行明细 + 按付款汇总。
-use crate::{Payment, RateSource};
+use crate::{category_name, Category, Payment, RateSource};
 use anyhow::{bail, Result};
 use rust_decimal::{prelude::ToPrimitive, Decimal};
 use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Formula, Workbook, Worksheet};
@@ -18,18 +18,19 @@ fn header(ws: &mut Worksheet, cols: &[(&str, f64)]) -> Result<()> {
     Ok(())
 }
 
-pub fn export(payments: &[Payment]) -> Result<Vec<u8>> {
+pub fn export(payments: &[Payment], categories: &[Category]) -> Result<Vec<u8>> {
     let num = Format::new().set_num_format("#,##0.00;[Red]-#,##0.00");
     let unit = Format::new().set_num_format("#,##0.00####");
     let rate_f = Format::new().set_num_format("0.0000##");
     let warn = Format::new().set_background_color(Color::RGB(0xFFE8B3)).set_font_color(Color::RGB(0x8A4B00));
     let bold = Format::new().set_bold().set_num_format("#,##0.00").set_border_top(FormatBorder::Thin);
     let wrap = Format::new().set_text_wrap().set_align(FormatAlign::Top);
+    let category = |p: &Payment| category_name(categories, p.category.as_deref()).unwrap_or("未分类").to_string();
     let mut wb = Workbook::new();
 
     let ws = wb.add_worksheet().set_name("明细 Items")?;
     header(ws, &[("完整编号", 24.0), ("分项编号", 13.0), ("交易日期", 12.0), ("报销人", 18.0), ("购买平台", 18.0), ("Title", 30.0), ("选型", 30.0),
-        ("数量", 7.0), ("单价(原币)", 12.0), ("币种", 7.0), ("金额(原币)", 12.0), ("汇率", 10.0), ("汇率来源", 12.0), ("HK$", 12.0), ("付款方式", 18.0), ("购买链接", 40.0)])?;
+        ("数量", 7.0), ("单价(原币)", 12.0), ("币种", 7.0), ("金额(原币)", 12.0), ("汇率", 10.0), ("汇率来源", 12.0), ("HK$", 12.0), ("付款方式", 18.0), ("购买链接", 40.0), ("领域", 22.0)])?;
     let mut r = 1;
     for p in payments {
         let Some(rate) = p.rate else { bail!("{} 还没有锁定汇率，不能导出", p.title()) };
@@ -50,17 +51,18 @@ pub fn export(payments: &[Payment]) -> Result<Vec<u8>> {
             ws.write_with_format(r, 13, f(l.hkd.unwrap_or_default()), &num)?;
             ws.write(r, 14, p.pay_label())?;
             ws.write_string(r, 15, &l.url)?;
+            ws.write_string(r, 16, category(p))?;
             r += 1;
         }
     }
     let total: Decimal = payments.iter().filter_map(|p| p.total_hkd(p.rate)).sum();
     ws.write_with_format(r, 12, "合计 HK$", &bold)?;
     ws.write_formula_with_format(r, 13, Formula::new(format!("=SUM(N2:N{r})")).set_result(total.to_string()), &bold)?;
-    if r > 1 { ws.autofilter(0, 0, r - 1, 15)?; }
+    if r > 1 { ws.autofilter(0, 0, r - 1, 16)?; }
 
     let ws = wb.add_worksheet().set_name("付款 Payments")?;
     header(ws, &[("完整编号", 24.0), ("编号", 8.0), ("类型", 10.0), ("交易日期", 12.0), ("报销人", 18.0), ("内容", 36.0), ("币种", 7.0), ("合计(原币)", 13.0),
-        ("其中运费", 11.0), ("汇率", 10.0), ("汇率说明", 34.0), ("合计 HK$", 13.0), ("付款方式", 18.0), ("状态", 12.0), ("备注", 30.0)])?;
+        ("其中运费", 11.0), ("汇率", 10.0), ("汇率说明", 34.0), ("合计 HK$", 13.0), ("付款方式", 18.0), ("状态", 12.0), ("备注", 30.0), ("领域", 22.0)])?;
     for (i, p) in payments.iter().enumerate() {
         let r = i as u32 + 1;
         ws.write(r, 0, p.code().unwrap_or_default())?;
@@ -78,6 +80,7 @@ pub fn export(payments: &[Payment]) -> Result<Vec<u8>> {
         ws.write(r, 12, p.pay_label())?;
         ws.write(r, 13, p.status.label())?;
         ws.write(r, 14, &p.note)?;
+        ws.write_string(r, 15, category(p))?;
     }
     let r = payments.len() as u32 + 1;
     ws.write_with_format(r, 10, "合计 HK$", &bold)?;

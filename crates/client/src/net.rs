@@ -25,6 +25,7 @@ pub enum Cmd {
     Fx(NaiveDate, Currency),
     ManualRate(ManualRate),
     SetBudget(Budget),
+    SetCategory { id: String, category: String, version: i64 },
     Pdf { id: String, to: PathBuf },
     Export { ids: Vec<String>, dir: PathBuf, evidence: bool },
     MarkPaid(Vec<(String, i64, String)>),
@@ -33,7 +34,7 @@ pub enum Cmd {
 
 pub enum Msg {
     LoggedIn(Session),
-    Synced { me: User, fx_alert: Option<String>, today_rate: RateInfo, budget: Option<Budget>, min_client: String },
+    Synced { me: User, fx_alert: Option<String>, today_rate: RateInfo, budget: Option<Budget>, categories: Vec<Category>, min_client: String },
     /// 本人刚完成的操作带来的新内容，不需要重新核对。
     Acted(String, String),
     Offline(String),
@@ -143,6 +144,19 @@ impl Worker {
                 self.say(Msg::Info(t!("预算已保存").into()));
                 self.sync()
             }
+            Cmd::SetCategory { id, category, version } => {
+                let r = self.api()?.send::<Payment>("PUT", &format!("/api/payments/{id}/category"), SetCategory { category, version });
+                match r {
+                    Ok(r) => {
+                        self.store.lock().unwrap().pulled(&r)?;
+                        self.say(Msg::Acted(r.id.clone(), r.seen()));
+                        self.say(Msg::Changed);
+                        self.say(Msg::Info(t!("领域已更改").into()));
+                        Ok(())
+                    }
+                    Err(e) => { if code(&e) == Some(409) { self.sync()?; } Err(e) }
+                }
+            }
             Cmd::Delete(id) => {
                 // 从未上传过的草稿只存在本地。
                 let synced = self.store.lock().unwrap().payment(&id)?.is_some_and(|(p, _)| p.version > 0);
@@ -188,9 +202,10 @@ impl Worker {
                 let mut ps = vec![];
                 for id in &ids { ps.push(self.store.lock().unwrap().payment(id)?.context(t!("找不到申请"))?.0); }
                 ps.sort_by_key(|p| p.seq);
+                let cats: Vec<Category> = self.store.lock().unwrap().get("categories").and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_default();
                 let out = dir.join(format!("Finance-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
                 std::fs::create_dir_all(&out)?;
-                std::fs::write(out.join("Finance.xlsx"), excel::export(&ps)?)?;
+                std::fs::write(out.join("Finance.xlsx"), excel::export(&ps, &cats)?)?;
                 std::fs::write(out.join("FO_Attachment.docx"), fo_docx::export(&ps)?)?;
                 if evidence {
                     for p in &ps { std::fs::write(out.join(format!("{}.pdf", p.code().unwrap_or_default())), self.evidence_pdf(p)?)?; }
@@ -320,9 +335,10 @@ impl Worker {
             s.set("role", &now_role)?;
             s.set("me", &serde_json::to_string(&r.me)?)?;
             s.set("budget", &serde_json::to_string(&r.budget)?)?;
+            s.set("categories", &serde_json::to_string(&r.categories)?)?;
         }
         self.say(Msg::Changed);
-        self.say(Msg::Synced { me: r.me, fx_alert: r.fx_alert, today_rate: r.today_rate, budget: r.budget, min_client: r.min_client });
+        self.say(Msg::Synced { me: r.me, fx_alert: r.fx_alert, today_rate: r.today_rate, budget: r.budget, categories: r.categories, min_client: r.min_client });
         busy.map_or(Ok(()), Err)
     }
 }
@@ -427,7 +443,7 @@ mod tests {
                     }
                 } else {
                     let rate = RateInfo { date: "2026-12-18".parse().unwrap(), currency: Currency::Cny, rate: None, source: RateSource::Pending, note: String::new() };
-                    (200, serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me: user.clone(), payments: db.iter().cloned().collect(), deleted: vec![], fx_alert: None, today_rate: rate, budget: None, min_client: String::new() }).unwrap())
+                    (200, serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me: user.clone(), payments: db.iter().cloned().collect(), deleted: vec![], fx_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new() }).unwrap())
                 };
                 let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
             }

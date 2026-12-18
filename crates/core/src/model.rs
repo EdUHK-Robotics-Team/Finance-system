@@ -183,6 +183,9 @@ pub struct Payment {
     /// 优惠券、满减等差额，减免填负数，使合计与实际付款一致。
     pub adjustment: Decimal,
     pub note: String,
+    /// 报销领域的 ID，用于统计花销占比；None 表示没有选，或由不认识这个字段的旧客户端写出。
+    #[serde(default)]
+    pub category: Option<String>,
 
     // 以下字段只由服务端写入。
     pub owner_id: i64,
@@ -261,6 +264,7 @@ impl Payment {
             delivery_fee: Decimal::ZERO,
             adjustment: Decimal::ZERO,
             note: String::new(),
+            category: None,
             owner_id: 0,
             owner_name: String::new(),
             owner_abbr: String::new(),
@@ -292,6 +296,8 @@ impl Payment {
         self.delivery_fee = n.delivery_fee;
         self.adjustment = n.adjustment;
         self.note = n.note.clone();
+        // 旧客户端不带这个字段，不能因此清掉已选的领域。
+        if n.category.is_some() { self.category = n.category.clone(); }
     }
 
     /// 可编辑内容是否相同，忽略服务器保存时去掉的首尾空格。
@@ -459,9 +465,10 @@ impl Payment {
 
     /// 推荐填写但不阻止提交的内容。
     pub fn suggestions(&self) -> Vec<String> {
-        self.products.iter().enumerate()
+        let category = self.category.is_none().then(|| "推荐选择报销领域，用于统计花销占比".to_string());
+        category.into_iter().chain(self.products.iter().enumerate()
             .filter(|(_, p)| p.url.trim().is_empty() && (p.skus.is_empty() || p.skus.iter().any(|s| !is_url(&s.url))))
-            .map(|(i, _)| format!("商品 {}：推荐填写购买链接，方便财务核对；商品已下架可以留空", i + 1))
+            .map(|(i, _)| format!("商品 {}：推荐填写购买链接，方便财务核对；商品已下架可以留空", i + 1)))
             .collect()
     }
 
@@ -592,6 +599,9 @@ pub struct SyncResponse {
     /// 仅发给财务成员；尚未设置时为空。
     #[serde(default)]
     pub budget: Option<Budget>,
+    /// 全部领域，包括已停用的（旧申请仍要显示名称）。
+    #[serde(default)]
+    pub categories: Vec<Category>,
     /// 能正常使用的最低客户端版本；更旧的客户端会提示更新。
     #[serde(default)]
     pub min_client: String,
@@ -601,6 +611,39 @@ pub struct SyncResponse {
 pub fn older_than(have: &str, need: &str) -> bool {
     let parse = |s: &str| s.split('.').map(|x| x.parse::<u64>().ok()).collect::<Option<Vec<_>>>();
     matches!((parse(have), parse(need)), (Some(a), Some(b)) if a < b)
+}
+
+/// 报销领域。由管理员设定；不删除，只停用，旧申请才能一直显示名称。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Category {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+pub fn category_name<'a>(list: &'a [Category], id: Option<&str>) -> Option<&'a str> {
+    list.iter().find(|c| Some(c.id.as_str()) == id).map(|c| c.name.as_str())
+}
+
+/// 财务更改一笔申请的领域。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SetCategory {
+    pub category: String,
+    pub version: i64,
+}
+
+/// 某个领域的花销。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CategorySpend {
+    /// None 为未分类。
+    pub id: Option<String>,
+    pub count: usize,
+    pub paid: Decimal,
+    pub pending: Decimal,
+}
+impl CategorySpend {
+    pub fn total(&self) -> Decimal { self.paid + self.pending }
 }
 
 /// 团队预算（港币）。只计入交易日期不早于 `since` 的付款，换年度时改起始日即可。
@@ -623,6 +666,8 @@ pub struct BudgetSummary {
     pub pending_count: usize,
     /// 没有汇率、未能计入金额的笔数。
     pub unpriced: usize,
+    /// 各领域的花销，金额从高到低；合计等于 paid + pending。
+    pub categories: Vec<CategorySpend>,
 }
 
 /// 在途 = 已提交且未报销（含退回修改中的）；草稿和已拒绝的不计。
@@ -637,7 +682,15 @@ pub fn budget_summary<'a>(since: Option<NaiveDate>, payments: impl IntoIterator<
             Some(x) => { x.1 += 1; x.2 += hkd; s.pending += hkd; s.pending_count += 1; }
             None => s.paid += hkd,
         }
+        let i = s.categories.iter().position(|c| c.id == p.category).unwrap_or_else(|| {
+            s.categories.push(CategorySpend { id: p.category.clone(), count: 0, paid: Decimal::ZERO, pending: Decimal::ZERO });
+            s.categories.len() - 1
+        });
+        let c = &mut s.categories[i];
+        c.count += 1;
+        if p.status == Status::Paid { c.paid += hkd } else { c.pending += hkd }
     }
+    s.categories.sort_by(|a, b| b.total().cmp(&a.total()).then_with(|| a.id.cmp(&b.id)));
     s
 }
 #[derive(Debug, Serialize, Deserialize)]
@@ -682,6 +735,35 @@ mod tests {
         assert_eq!((s.paid, s.pending, s.pending_count, s.unpriced), (d("100"), d("70"), 3, 1));
         assert_eq!(s.stages.iter().map(|x| x.1).sum::<usize>(), 3);
         assert_eq!(budget_summary(None, &ps).paid, d("1099"));
+    }
+    #[test]
+    fn spending_is_grouped_by_category() {
+        let mk = |cat: Option<&str>, status, hkd: &str| {
+            let mut p = sample();
+            p.products = vec![Product { skus: vec![Sku { unit_price: Some(d(hkd)), ..Default::default() }], ..Default::default() }];
+            p.delivery_fee = Decimal::ZERO;
+            (p.category, p.status, p.rate) = (cat.map(Into::into), status, Some(Decimal::ONE));
+            p
+        };
+        let ps = [mk(Some("mech"), Status::Paid, "100"), mk(Some("mech"), Status::Approved, "20"), mk(Some("elec"), Status::FinalReview, "300"),
+            mk(None, Status::Paid, "5"), mk(Some("elec"), Status::Draft, "999"), mk(Some("daily"), Status::Rejected, "999")];
+        let s = budget_summary(None, &ps);
+        let got: Vec<_> = s.categories.iter().map(|c| (c.id.as_deref(), c.count, c.paid, c.pending)).collect();
+        assert_eq!(got, [(Some("elec"), 1, d("0"), d("300")), (Some("mech"), 2, d("100"), d("20")), (None, 1, d("5"), d("0"))]);
+        assert_eq!(s.categories.iter().map(CategorySpend::total).sum::<Decimal>(), s.paid + s.pending);
+    }
+    #[test]
+    fn older_client_keeps_the_category() {
+        let mut p = sample();
+        p.category = Some("mech".into());
+        let mut v = serde_json::to_value(&p).unwrap();
+        v.as_object_mut().unwrap().remove("category");
+        p.copy_editable_from(&serde_json::from_value(v).unwrap());
+        assert_eq!(p.category.as_deref(), Some("mech"));
+        let mut n = p.clone();
+        n.category = Some("elec".into());
+        p.copy_editable_from(&n);
+        assert_eq!(p.category.as_deref(), Some("elec"));
     }
     fn sku(v: &str, qty: u32, price: &str) -> Sku {
         Sku { specs: vec![Spec { name: "规格".into(), value: v.into() }], qty, unit_price: Some(d(price)), url: String::new() }
@@ -760,6 +842,9 @@ mod tests {
     fn product_link_is_recommended_not_required() {
         let today = "2026-12-17".parse().unwrap();
         let mut p = sample();
+        assert_eq!(p.suggestions().len(), 1, "没有选领域时只提醒");
+        assert!(p.problems(today).is_empty());
+        p.category = Some("mech".into());
         assert!(p.suggestions().is_empty());
         p.products[0].url = " ".into();
         assert!(p.problems(today).is_empty(), "没有链接也能提交：{:?}", p.problems(today));

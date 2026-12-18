@@ -90,6 +90,14 @@ async fn home(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Fields>) ->
         }
         b += r#"</table></section><section><h2>批量添加队员</h2><p>每行一位：<code>邮箱,姓名,缩写(可空),权限(可空，finance / admin)</code></p>
             <form method="post" action="/do" style="display:block"><textarea name="csv" placeholder="s1234567@s.eduhk.hk,Stephen Zhang,STE,finance"></textarea><br><button name="do" value="import">添加</button></form></section>"#;
+        b += "<section><h2>报销领域</h2><p>填报时选择，用于预算看板的花销占比。停用后不能再选，旧申请仍显示原名称；改名会同时改变旧申请显示的名称。</p><table><tr><th>名称</th><th>申请</th><th></th><th></th></tr>";
+        for (i, k) in db::categories(&c)?.iter().enumerate() {
+            let n: i64 = c.query_row("SELECT count(*) FROM payments WHERE category=?1 AND seq IS NOT NULL", [&k.id], |r| r.get(0))?;
+            b += &format!(r#"<tr class="{}"><td><input form="k{i}" name="name" value="{}" size="28" maxlength="30"></td><td>{n} 笔</td><td><label><input type="checkbox" form="k{i}" name="archived" {}>停用</label></td>
+                <td><form id="k{i}" method="post" action="/do"><input type="hidden" name="id" value="{}"><button name="do" value="category">保存</button></form></td></tr>"#,
+                if k.archived { "off" } else { "" }, esc(&k.name), if k.archived { "checked" } else { "" }, esc(&k.id));
+        }
+        b += r#"</table><form method="post" action="/do" style="margin-top:12px"><input name="name" placeholder="新领域的名称" size="28" maxlength="30"><button name="do" value="add-category">添加</button></form></section>"#;
         b += "<section><h2>操作记录</h2><table>";
         let mut st = c.prepare("SELECT at,actor,text FROM audit ORDER BY id DESC LIMIT 60")?;
         let mut rows = st.query([])?;
@@ -181,6 +189,22 @@ fn perform(a: &App, h: &HeaderMap, me: &finance_core::User, f: &Fields) -> Resul
             // 姓名和缩写出现在编号里，让客户端重新拉取。
             tx.execute("UPDATE payments SET rev=?1 WHERE owner_id=?2", params![db::bump(&tx, "rev")?, id])?;
             let m = format!("更新 {email}：{} {abbr} 财务={} 管理员={} 停用={}", get("name"), on("finance"), on("admin"), on("disabled"));
+            db::audit(&tx, &me.email, &m)?;
+            m
+        }
+        "add-category" => {
+            db::add_category(&tx, get("name"))?;
+            db::bump(&tx, "rev")?; // 触发一次备份
+            let m = format!("添加报销领域：{}", get("name"));
+            db::audit(&tx, &me.email, &m)?;
+            m
+        }
+        "category" => {
+            let (name, off) = (db::check_category_name(get("name"))?, f.contains_key("archived"));
+            let old = db::categories(&tx)?.into_iter().find(|k| k.id == get("id")).context("找不到这个领域")?;
+            tx.execute("UPDATE categories SET name=?1,archived=?2 WHERE id=?3", params![name, off, old.id]).context("名称可能已被使用")?;
+            db::bump(&tx, "rev")?;
+            let m = format!("更新报销领域：{} → {name} 停用={off}", old.name);
             db::audit(&tx, &me.email, &m)?;
             m
         }

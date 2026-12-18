@@ -82,6 +82,14 @@ impl App {
         });
         card(ui, |ui| {
             ui.label(strong(t!("交易信息"), 16.0));
+            // 停用的领域不再供选择；已选中的仍显示，以免看起来没有选。
+            let cats: Vec<&Category> = self.categories.iter().filter(|c| !c.archived || p.category.as_deref() == Some(&c.id)).collect();
+            if !cats.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    label(ui, t!("报销领域"));
+                    for c in cats { ui.selectable_value(&mut p.category, Some(c.id.clone()), &c.name); }
+                });
+            }
             ui.horizontal_wrapped(|ui| {
                 label(ui, t!("购买平台"));
                 for x in Platform::ALL { ui.selectable_value(&mut p.platform, *x, x.show()); }
@@ -190,6 +198,18 @@ impl App {
                     ui.label(v);
                     ui.add_space(14.0);
                 }
+            });
+            if self.categories.is_empty() { return; }
+            ui.horizontal(|ui| {
+                ui.label(muted(t!("报销领域")));
+                let now = category_name(&self.categories, p.category.as_deref()).unwrap_or(t!("未分类")).to_string();
+                // 只影响统计，所以已报销的也可以由财务更正。
+                if !self.is_finance() || p.status == Status::Draft { ui.label(now); return; }
+                let mut pick = p.category.clone();
+                ComboBox::from_id_salt("category").width(220.0).selected_text(now).show_ui(ui, |ui| {
+                    for c in self.categories.iter().filter(|c| !c.archived) { ui.selectable_value(&mut pick, Some(c.id.clone()), &c.name); }
+                });
+                if let Some(category) = pick.filter(|c| Some(c) != p.category.as_ref()) { self.send(Cmd::SetCategory { id: p.id.clone(), category, version: p.version }); }
             });
         });
         card(ui, |ui| {

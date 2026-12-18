@@ -87,6 +87,7 @@ pub fn export(cfg: &Config, to: &Path) -> Result<()> {
         let c = db::open(&snap)?;
         c.execute("DELETE FROM sessions", [])?;
         let ps = db::payments(&c, "p.seq IS NOT NULL AND p.rate IS NOT NULL ORDER BY p.seq", [])?;
+        let cats = db::categories(&c)?;
         c.execute_batch("PRAGMA journal_mode=DELETE; VACUUM;")?;
         drop(c);
         let tmp = to.with_extension("partial");
@@ -96,7 +97,7 @@ pub fn export(cfg: &Config, to: &Path) -> Result<()> {
         z.start_file("finance.db", deflate)?;
         std::io::copy(&mut fs::File::open(&snap)?, &mut z)?;
         z.start_file("payments.xlsx", store)?;
-        z.write_all(&finance_core::excel::export(&ps)?)?;
+        z.write_all(&finance_core::excel::export(&ps, &cats)?)?;
         for sha in shas(&snap)? {
             z.start_file(format!("evidence/{sha}.jpg"), store)?;
             std::io::copy(&mut fs::File::open(api::blob_path(&cfg.evidence_dir(), &sha)).with_context(|| format!("凭证文件缺失 {sha}"))?, &mut z)?;
@@ -142,7 +143,8 @@ pub fn restore(cfg: &Config, from: &Path) -> Result<()> {
         }
     }
     {
-        let c = db::open(&new_db)?;
+        // 备份可能来自旧版本，要先升级。原备份文件不动，升级前的副本随工作目录清理。
+        let c = db::open_and_upgrade(&new_db, &work.join("upgrade"))?;
         c.execute("UPDATE meta SET value=?1 WHERE key='epoch'", [uuid::Uuid::new_v4().to_string()])?;
         c.execute("DELETE FROM sessions", [])?;
         db::audit(&c, "系统", &format!("从 {} 恢复", from.display()))?;
