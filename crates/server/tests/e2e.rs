@@ -295,6 +295,12 @@ fn full_workflow() {
     let r = agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(&[("do", "import"), ("csv", "new@s.eduhk.hk,Steven Zhang\n")]).unwrap();
     assert_eq!(r.status(), 303);
     assert!(agent.get(&format!("{}/", s.admin)).set("Cookie", &cookie).call().unwrap().into_string().unwrap().contains("value=\"STZ\""));
+    // 改缩写：已有编号一起改用新缩写，序号不变
+    let (id, old) = (sync(&ste, 0).me.id.to_string(), done.code().unwrap());
+    assert_eq!(agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(&[("do", "save"), ("id", &id), ("name", "Stephen Zhang"), ("abbr", "SZG")]).unwrap().status(), 303);
+    let r = sync(&ste, done.rev);
+    assert_eq!(r.payments.iter().find(|p| p.id == done.id).unwrap().code().unwrap(), old.replace("-STE-", "-SZG-"));
+
     // 领域：添加、改名、停用；重名和空名称不生效
     let form = |f: &[(&str, &str)]| assert_eq!(agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(f).unwrap().status(), 303);
     form(&[("do", "add-category"), ("name", "比赛 <差旅>")]);
