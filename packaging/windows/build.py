@@ -40,7 +40,7 @@ src = re.sub(r'"([^"]*[^\x00-\x7f][^"]*)"', hold, src)
 src.encode("ascii")
 (tmp / "a.wxs").write_text(src, "ascii")
 run("wixl", "-a", "x64", "--ext", "ui", "--extdir", tmp, "-D", f"Version={version}", "-D", f"Bin={exes}", "-D", f"Assets={assets}",
-    "-D", f"Icon={assets / 'app-icon.ico'}", "-D", f"Banner={banner}", "-o", out, tmp / "a.wxs")
+    "-D", f"Icon={assets / 'app-icon.ico'}", "-D", f"Banner={banner}", "-D", f"DesktopHelper={pathlib.Path(out).parent / 'desktop.dll'}", "-o", out, tmp / "a.wxs")
 
 # 代码页要最先设定。之后用 UTF-8 导入，msibuild 会按代码页存成 GBK。
 (tmp / "_ForceCodepage.idt").write_bytes(f"\r\n\r\n{PAGE}\t_ForceCodepage\r\n".encode())
@@ -80,7 +80,7 @@ def fix_dialogs(idt):
     return "\r\n".join("\t".join(d) for d in rows)
 
 
-TABBABLE = ("PushButton", "PathEdit", "DirectoryCombo", "DirectoryList", "ListBox")
+TABBABLE = ("PushButton", "CheckBox", "PathEdit", "DirectoryCombo", "DirectoryList", "ListBox")
 left = set(range(len(texts)))
 first = {}  # 对话框 → 按顺序排好的可操作控件，由 fix_controls 填写
 # 对话框的起始控件取决于控件顺序，所以 Dialog 要排在 Control 之后。
@@ -122,7 +122,41 @@ def check_tab_order():
             sys.exit(f"{d[0]} 的起始控件 {d[7]} 不能获得焦点")
 
 
+def check_finish():
+    """完成页的两个选择必须独立，且仅能由本次安装成功后的“完成”触发。"""
+    def rows(table):
+        return [line.split("\t") for line in run("msiinfo", "export", out, table).decode().splitlines()[3:] if line]
+
+    controls = {c[1]: c for c in rows("Control") if c[0] == "FinDoneDlg" and c[2] == "CheckBox"}
+    props = dict(rows("Property"))
+    actions = {a[0]: a[1:4] for a in rows("CustomAction")}
+    conditions = [r[1:] for r in rows("ControlCondition") if r[0] == "FinDoneDlg"]
+    options = [("Desktop", "FinDesktop", "CreateDesktopLink"), ("Launch", "FinLaunch", "LaunchFinance")]
+    if set(controls) != {control for control, _, _ in options}:
+        sys.exit("完成页缺少打开程序或创建桌面快捷方式的选项")
+    for control, prop, _ in options:
+        c = controls[control]
+        if c[8] != prop or props.get(prop) != "1" or int(c[7]) & 3 != 2 or [control, "Show", "NOT Installed"] not in conditions:
+            sys.exit(f"{control} 应当默认勾选，并且只在安装成功时显示")
+    events = [r for r in rows("ControlEvent") if r[:2] == ["FinDoneDlg", "OK"]]
+    expected = [["DoAction", action, f"NOT Installed AND {prop}"] for _, prop, action in options]
+    if [r[2:5] for r in sorted(events, key=lambda x: int(x[5]))] != expected + [["EndDialog", "Return", "1"]]:
+        sys.exit(f"完成按钮的两个动作必须分别检查选项并在关闭对话框之前执行：{events}")
+    if actions.get("LaunchFinance") != ["210", "AppExe", ""]:
+        sys.exit("打开程序必须异步执行，不能让安装器等待应用退出")
+    if actions.get("CreateDesktopLink") != ["65", "DesktopHelper", "CreateDesktopLink"] or actions.get("RemoveDesktopLink") != ["65", "DesktopHelper", "RemoveDesktopLink"]:
+        sys.exit("桌面快捷方式处理程序缺失")
+    execute = {r[0]: r[1:] for r in rows("InstallExecuteSequence")}
+    ui = {r[0]: r[1:] for r in rows("InstallUISequence")}
+    if ui.get("FinDoneDlg") != ["", "-1"] or any(a in execute or a in ui for _, _, a in options):
+        sys.exit("静默安装或失败退出不应触发完成页的选项")
+    removal = execute.get("RemoveDesktopLink")
+    if not removal or removal[0] != 'Installed AND REMOVE~="ALL"' or not int(execute["InstallValidate"][1]) < int(removal[1]) < int(execute["RemoveShortcuts"][1]):
+        sys.exit("卸载时应先核对并清理桌面快捷方式，再移除开始菜单入口")
+
+
 check_tab_order()
+check_finish()
 uuid = re.search(r"\{[0-9A-F-]{36}\}", run("msiinfo", "suminfo", out).decode(errors="replace")).group(0)
 run("msibuild", out, "-s", "EdUHK Robotics Finance", "EdUHK Robotics Team", "x64;2052", uuid)
 shutil.rmtree(tmp)
