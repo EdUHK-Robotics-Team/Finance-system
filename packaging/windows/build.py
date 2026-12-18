@@ -58,18 +58,33 @@ def fix_controls(idt):
             c[7] = str(int(c[7]) | 0x40)  # 靠右
         if c[2] == "DirectoryCombo":
             c[7] = str(int(c[7]) | 0x70000)  # 列出移动、固定和网络磁盘
+        c[10] = ""  # wixl 会给队徽也加指针，先全部清掉
         # Tab 顺序按位置从上到下、从左到右；wixl 会漏掉路径框。错误对话框由系统排列。
-        if c[2] in ("PushButton", "PathEdit", "DirectoryCombo", "DirectoryList", "ListBox") and c[0] != "FinErrorDlg":
+        if c[2] in TABBABLE and c[0] != "FinErrorDlg":
             order.setdefault(c[0], []).append(((int(c[4]), int(c[3])), c))
     for cs in order.values():
         cs.sort(key=lambda x: x[0])
-        for i, (_, c) in enumerate(cs):
-            c[10] = cs[(i + 1) % len(cs)][1][1]
+        if len(cs) > 1:
+            for i, (_, c) in enumerate(cs):
+                c[10] = cs[(i + 1) % len(cs)][1][1]
+    first.update({d: [c[1] for _, c in cs] for d, cs in order.items()})
     return "\r\n".join("\t".join(c) for c in rows)
 
 
+def fix_dialogs(idt):
+    """起始控件必须在 Tab 环里；wixl 会选中说明文字。"""
+    rows = [r.split("\t") for r in idt.split("\r\n")]
+    for d in rows[3:]:
+        if d[0] in first and d[7] not in first[d[0]]:
+            d[7] = d[8] or first[d[0]][0]
+    return "\r\n".join("\t".join(d) for d in rows)
+
+
+TABBABLE = ("PushButton", "PathEdit", "DirectoryCombo", "DirectoryList", "ListBox")
 left = set(range(len(texts)))
-for table in run("msiinfo", "tables", out).decode().split():
+first = {}  # 对话框 → 按顺序排好的可操作控件，由 fix_controls 填写
+# 对话框的起始控件取决于控件顺序，所以 Dialog 要排在 Control 之后。
+for table in sorted(run("msiinfo", "tables", out).decode().split(), key=lambda t: t == "Dialog"):
     if table.startswith("_"):
         continue
     idt = run("msiinfo", "export", out, table).decode("utf-8")
@@ -78,6 +93,8 @@ for table in run("msiinfo", "tables", out).decode().split():
         new = re.sub(r"@@(\d{3})@@", lambda m: (left.discard(int(m[1])), texts[int(m[1])])[1], idt)
     if table == "Control":
         new = fix_controls(new)
+    if table == "Dialog":
+        new = fix_dialogs(new)
     if new != idt:
         f = tmp / f"{table}.idt"
         f.write_bytes(new.encode("utf-8"))
@@ -85,6 +102,27 @@ for table in run("msiinfo", "tables", out).decode().split():
 if left:
     sys.exit(f"这些文字没有写进安装包：{[texts[i] for i in left]}")
 
+
+def check_tab_order():
+    """Tab 顺序必须是经过全部可操作控件的一个环，否则 Windows 打开安装界面时报错 2810。"""
+    rows = lambda t: [r.split("\t") for r in run("msiinfo", "export", out, t).decode("utf-8").split("\r\n")[3:] if r]
+    controls = rows("Control")
+    for d in rows("Dialog"):
+        if d[0] == "FinErrorDlg":
+            continue
+        step = {c[1]: c[10] for c in controls if c[0] == d[0] and c[10]}
+        # 只有一个控件时不需要指针。
+        seen, at = [], d[7]
+        while step and at in step and at not in seen:
+            seen.append(at)
+            at = step[at]
+        if len(seen) != len(step) or (step and at != d[7]):
+            sys.exit(f"{d[0]} 的 Tab 顺序不是一个环：从 {d[7]} 开始，{step}")
+        if d[7] not in [c[1] for c in controls if c[0] == d[0] and c[2] in TABBABLE]:
+            sys.exit(f"{d[0]} 的起始控件 {d[7]} 不能获得焦点")
+
+
+check_tab_order()
 uuid = re.search(r"\{[0-9A-F-]{36}\}", run("msiinfo", "suminfo", out).decode(errors="replace")).group(0)
 run("msibuild", out, "-s", "EdUHK Robotics Finance", "EdUHK Robotics Team", "x64;2052", uuid)
 shutil.rmtree(tmp)

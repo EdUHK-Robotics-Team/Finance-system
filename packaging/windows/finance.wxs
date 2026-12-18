@@ -60,6 +60,12 @@
       <TextStyle Id="Normal" FaceName="Microsoft YaHei UI" Size="9" />
       <TextStyle Id="Big" FaceName="Microsoft YaHei UI" Size="14" Bold="yes" />
       <TextStyle Id="Small" FaceName="Microsoft YaHei UI" Size="7" Red="110" Green="125" Blue="118" />
+      <!-- “新建”文件夹按钮要用的默认名称，以及磁盘空间的单位。 -->
+      <UIText Id="NewFolder" Value="NewFldr|新建文件夹" />
+      <UIText Id="bytes" Value="bytes" />
+      <UIText Id="KB" Value="KB" />
+      <UIText Id="MB" Value="MB" />
+      <UIText Id="GB" Value="GB" />
       <Property Id="DefaultUIFont" Value="Normal" />
       <Property Id="ErrorDialog" Value="FinErrorDlg" />
       <!-- 署名由团队指定，与客户端 setup.rs 的 CREDIT 一致。 -->
