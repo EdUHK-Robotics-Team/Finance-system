@@ -906,7 +906,7 @@ mod login_tests {
         std::fs::create_dir(&dir).unwrap();
         let store=crate::store::Store::open(&dir.join("cache.db")).unwrap();
         let ctx = Context::default();
-        install(&ctx);
+        install(&ctx).unwrap();
         let mut app=App::new(&ctx,store);
         ctx.memory_mut(|m|m.set_everything_is_visible(true));
         for (width,height) in [(980.,620.),(1066.,712.),(1240.,820.)] {

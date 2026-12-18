@@ -4,7 +4,8 @@ import os.path
 app = defines["app"]  # noqa: F821  由 dmgbuild -D 传入
 here = defines["here"]  # noqa: F821
 
-format = "UDZO"
+# LZMA 压缩，macOS 10.15 起支持；应用本身要求 11。
+format = "ULMO"
 files = [app]
 symlinks = {"Applications": "/Applications"}
 icon = os.path.join(app, "Contents/Resources/icon.icns")
