@@ -39,6 +39,10 @@ impl Limits {
     pub fn login(&self, who: &str) -> Result<()> {
         if self.add("login", who, 1, 20, MINUTE) { Ok(()) } else { fail(StatusCode::TOO_MANY_REQUESTS, "登录尝试过于频繁，请一分钟后再试") }
     }
+    /// 动态码只有 6 位，必须限制猜测次数。
+    pub fn second_factor(&self, user: i64) -> Result<()> {
+        if self.add("2fa", &user.to_string(), 1, 10, MINUTE * 15) { Ok(()) } else { fail(StatusCode::TOO_MANY_REQUESTS, "验证次数过多，请 15 分钟后再试") }
+    }
     pub fn request(&self, user: i64) -> Result<()> {
         if self.add("request", &user.to_string(), 1, 1200, MINUTE) { Ok(()) } else { fail(StatusCode::TOO_MANY_REQUESTS, "操作过于频繁，请稍后再试") }
     }

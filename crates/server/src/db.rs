@@ -68,6 +68,10 @@ pub const MIGRATIONS: &[Step] = &[
         ALTER TABLE payments ADD COLUMN category TEXT NOT NULL DEFAULT '';
         CREATE TABLE categories(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, pos INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
         INSERT INTO categories(id,name,pos) VALUES('mech','Mech 相关',1),('elec','Elec & Software 相关',2),('daily','日常材料',3);")?),
+    // 3：管理控制台的两步验证。恢复码只存哈希。
+    |c| Ok(c.execute_batch("
+        CREATE TABLE totp(user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, secret TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, last_step INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+        CREATE TABLE recovery_codes(user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, hash TEXT NOT NULL, PRIMARY KEY(user_id, hash)) WITHOUT ROWID;")?),
 ];
 
 /// 当前程序使用的数据库版本。
@@ -348,6 +352,22 @@ mod upgrade_tests {
         assert_eq!(ps.iter().filter(|p| p.category.is_some()).count(), 3);
         let old: Payment = serde_json::from_str(include_str!("../../core/tests/fixtures/payment-0.3.0.json")).unwrap();
         assert_eq!((old.category.as_deref(), ps.iter().find(|p| p.id == old.id)), (Some("mech"), Some(&old)));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// 版本 3 的样本：升级后两步验证仍然开启，恢复码仍可用。
+    #[test]
+    fn two_step_survives_upgrade_from_version_3() {
+        let d = dir();
+        std::fs::create_dir_all(&d).unwrap();
+        let c = Connection::open(d.join("finance.db")).unwrap();
+        c.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        c.execute_batch(include_str!("../tests/fixtures/v3.sql")).unwrap();
+        let c = upgrade(c, &d.join("b"), MIGRATIONS).unwrap();
+        assert_eq!(payments(&c, "1", []).unwrap().len(), 7);
+        assert!(crate::totp::enabled(&c, 3).unwrap());
+        assert_eq!(crate::totp::verify(&c, 3, "AAAAA-BBBBB", 59).unwrap(), Some(crate::totp::Used::Recovery));
+        assert_eq!(crate::totp::verify(&c, 3, "287082", 59).unwrap(), Some(crate::totp::Used::Code));
         std::fs::remove_dir_all(d).unwrap();
     }
 

@@ -14,7 +14,7 @@ struct Identity { sub: String, email: String }
 pub fn random() -> String { URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>()) }
 pub fn challenge(verifier: &str) -> String { URL_SAFE_NO_PAD.encode(Sha256::digest(verifier)) }
 pub fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
-fn hash(token: &str) -> String { hex(&Sha256::digest(token)) }
+pub fn hash(token: &str) -> String { hex(&Sha256::digest(token)) }
 
 /// ID token 直接经 TLS 从 Google 的 token 端点取得，按 OIDC Core 3.1.3.7 可不验签，但必须核对各项声明。
 fn check_claims(c: &serde_json::Value, client_id: &str, nonce: &str, now: i64) -> Result<Identity> {
@@ -59,10 +59,10 @@ fn bind(c: &Connection, who: &Identity) -> Result<User> {
     Ok(c.query_row(&format!("SELECT {} FROM users WHERE id=?1", db::USER_COLS), [id], db::user_row)?)
 }
 
-/// scope：client（30 天）或 admin（8 小时）。数据库只保存 token 的哈希。
+/// scope：client（30 天）、admin（8 小时）或 admin-2fa（已过第一步、等待两步验证，10 分钟）。数据库只保存 token 的哈希。
 pub fn new_session(c: &Connection, user: i64, scope: &str) -> Result<String> {
     let token = random();
-    let ttl = if scope == "admin" { 8 * 3600 } else { 30 * 86400 };
+    let ttl = match scope { "admin" => 8 * 3600, "admin-2fa" => 600, _ => 30 * 86400 };
     let now = Utc::now().timestamp();
     c.execute("DELETE FROM sessions WHERE expires_at<?1", [now])?;
     c.execute("INSERT INTO sessions VALUES(?1,?2,?3,?4,?5)", params![hash(&token), user, scope, db::now_str(), now + ttl])?;
