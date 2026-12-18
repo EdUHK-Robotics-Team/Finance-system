@@ -1351,7 +1351,6 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
- "dirs",
  "finance-core",
  "finance-secret",
  "rusqlite",
@@ -1369,7 +1368,6 @@ dependencies = [
  "anyhow",
  "base64",
  "chrono",
- "dirs",
  "eframe",
  "egui-phosphor",
  "egui_extras",
@@ -1425,6 +1423,7 @@ dependencies = [
 name = "finance-secret"
 version = "0.3.0"
 dependencies = [
+ "dirs",
  "keyring",
 ]
 

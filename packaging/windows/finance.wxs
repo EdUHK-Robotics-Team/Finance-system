@@ -1,0 +1,232 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Windows 安装程序。由 packaging/build-msi.sh 用 wixl（msitools）生成，Linux 上即可编译。
+     UpgradeCode 和各组件的 Guid 永远不能改，否则新版装不到旧版上面，卸载也会留下文件。 -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="EdUHK Robotics Finance" Language="2052" Codepage="936" Version="$(var.Version)"
+           Manufacturer="EdUHK Robotics Team" UpgradeCode="6A0C6B1E-3C0B-4D5B-9C55-0F4B7D0C2A71">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Languages="2052" SummaryCodepage="936"
+             Description="EdUHK Robotics Finance" Manufacturer="EdUHK Robotics Team" />
+    <Media Id="1" Cabinet="finance.cab" EmbedCab="yes" />
+    <!-- 预发布版 0.3.0-rc.1 与正式版 0.3.0 的数字版本相同，也要能互相覆盖。 -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="已经安装了更新的版本。如需退回旧版，请先卸载。" />
+
+    <!-- 升级时先删旧文件再装新的。文件表里没有版本号，不强制覆盖的话，Windows 会以为旧文件更新而跳过复制，
+         结果新旧都没有。 -->
+    <Property Id="REINSTALLMODE" Value="amus" />
+    <Property Id="ARPPRODUCTICON" Value="app.ico" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/EdUHK-Robotics-Team/Finance-system" />
+    <Icon Id="app.ico" SourceFile="$(var.Icon)" />
+
+    <!-- 用户选的是上一层文件夹，程序总是放进里面自己的文件夹，选到磁盘根目录也不会把文件散落出来。
+         升级时沿用上次的选择。静默安装：msiexec /i 安装包.msi /qn PARENTDIR="D:\软件" -->
+    <Property Id="PARENTDIR" Secure="yes">
+      <RegistrySearch Id="PreviousDir" Root="HKLM" Key="Software\EdUHK Robotics Finance" Name="ParentDir" Type="raw" Win64="yes" />
+    </Property>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="PARENTDIR" Name=".">
+        <Directory Id="INSTALLDIR" Name="EdUHK Robotics Finance">
+          <Component Id="App" Guid="0E0B7A64-6F0C-4B1C-8E0B-3F5E5F9E6C11" Win64="yes">
+            <File Id="AppExe" Name="eduhk-finance.exe" Source="$(var.Bin)/eduhk-finance.exe" KeyPath="yes" />
+            <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="EdUHK Robotics Finance" Target="[INSTALLDIR]eduhk-finance.exe" WorkingDirectory="INSTALLDIR" Icon="app.ico" IconIndex="0" />
+            <RegistryValue Root="HKLM" Key="Software\EdUHK Robotics Finance" Name="ParentDir" Type="string" Value="[PARENTDIR]" />
+          </Component>
+          <Component Id="Cli" Guid="B5C1D6B2-7A77-4C39-A5B4-58D1F1D6E822" Win64="yes">
+            <File Id="CliExe" Name="eduhk-finance-cli.exe" Source="$(var.Bin)/eduhk-finance-cli.exe" KeyPath="yes" />
+          </Component>
+          <Component Id="FontLicense" Guid="3D9E3C0F-12C8-4E7C-9C0A-6A2B8A7D4F33" Win64="yes">
+            <File Id="FontLicenseTxt" Name="NotoSansSC-LICENSE.txt" Source="$(var.Assets)/NotoSansSC-LICENSE.txt" KeyPath="yes" />
+          </Component>
+        </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <Feature Id="Main" Title="EdUHK Robotics Finance" Level="1" ConfigurableDirectory="PARENTDIR">
+      <ComponentRef Id="App" />
+      <ComponentRef Id="Cli" />
+      <ComponentRef Id="FontLicense" />
+    </Feature>
+
+    <UIRef Id="FinanceUI" />
+  </Product>
+
+  <Fragment>
+    <Binary Id="Banner" SourceFile="$(var.Banner)" />
+    <UI Id="FinanceUI">
+      <TextStyle Id="Normal" FaceName="Microsoft YaHei UI" Size="9" />
+      <TextStyle Id="Big" FaceName="Microsoft YaHei UI" Size="14" Bold="yes" />
+      <TextStyle Id="Small" FaceName="Microsoft YaHei UI" Size="7" Red="110" Green="125" Blue="118" />
+      <Property Id="DefaultUIFont" Value="Normal" />
+      <Property Id="ErrorDialog" Value="FinErrorDlg" />
+      <!-- 署名由团队指定，与客户端 setup.rs 的 CREDIT 一致。 -->
+      <Property Id="Credit" Value="by EdUHK Robotics Team Steven Zhang Yancheng, DEC 2027" />
+
+      <Dialog Id="FinSetupDlg" Width="370" Height="270" Title="安装 [ProductName]" TrackDiskSpace="yes">
+        <Control Id="Install" Type="PushButton" ElevationShield="yes" X="232" Y="234" Width="60" Height="18" Default="yes" Text="安装">
+          <Publish Event="SetTargetPath" Value="PARENTDIR" Order="1" />
+          <Publish Event="SpawnDialog" Value="FinDiskDlg" Order="2" Condition="OutOfDiskSpace = 1" />
+          <Publish Event="EndDialog" Value="Return" Order="3" Condition="OutOfDiskSpace &lt;&gt; 1" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="300" Y="234" Width="60" Height="18" Cancel="yes" Text="取消">
+          <Publish Event="SpawnDialog" Value="FinCancelDlg" />
+        </Control>
+        <Control Id="Logo" Type="Bitmap" X="0" Y="0" Width="370" Height="74" Text="Banner" />
+        <Control Id="Title" Type="Text" X="20" Y="86" Width="330" Height="22" Transparent="yes" NoPrefix="yes" Text="{\Big}安装 [ProductName]" />
+        <Control Id="About" Type="Text" X="20" Y="110" Width="330" Height="14" Transparent="yes" NoPrefix="yes" Text="版本 [ProductVersion]。报销与采购申请的桌面客户端。" />
+        <Control Id="DirLabel" Type="Text" X="20" Y="132" Width="330" Height="12" NoPrefix="yes" Text="安装到（会在里面建立 EdUHK Robotics Finance 文件夹）：" />
+        <Control Id="Dir" Type="PathEdit" X="20" Y="146" Width="262" Height="18" Property="PARENTDIR" />
+        <Control Id="Browse" Type="PushButton" X="290" Y="146" Width="60" Height="18" Text="更改...">
+          <Publish Event="SpawnDialog" Value="FinBrowseDlg" />
+        </Control>
+        <Control Id="DataNote" Type="Text" X="20" Y="174" Width="330" Height="30" NoPrefix="yes" Text="草稿、凭证等资料与程序分开存放。第一次打开程序时，由你选择放在哪里。" />
+        <Control Id="Line" Type="Line" X="0" Y="226" Width="370" Height="0" />
+        <Control Id="CreditText" Type="Text" X="90" Y="256" Width="270" Height="11" NoPrefix="yes" Text="{\Small}[Credit]" />
+      </Dialog>
+
+      <Dialog Id="FinBrowseDlg" Width="370" Height="270" Title="选择安装位置">
+        <Control Id="Path" Type="PathEdit" X="20" Y="20" Width="330" Height="18" Property="PARENTDIR" />
+        <Control Id="Drive" Type="DirectoryCombo" X="20" Y="46" Width="240" Height="80" Property="PARENTDIR">
+          <Subscribe Event="IgnoreChange" Attribute="IgnoreChange" />
+        </Control>
+        <Control Id="Up" Type="PushButton" X="266" Y="46" Width="40" Height="17" Text="向上">
+          <Publish Event="DirectoryListUp" Value="0" />
+        </Control>
+        <Control Id="New" Type="PushButton" X="310" Y="46" Width="40" Height="17" Text="新建">
+          <Publish Event="DirectoryListNew" Value="0" />
+        </Control>
+        <Control Id="List" Type="DirectoryList" X="20" Y="70" Width="330" Height="146" Property="PARENTDIR" Sunken="yes" TabSkip="no" />
+        <Control Id="Line" Type="Line" X="0" Y="226" Width="370" Height="0" />
+        <Control Id="OK" Type="PushButton" X="232" Y="234" Width="60" Height="18" Default="yes" Text="确定">
+          <Publish Event="SetTargetPath" Value="PARENTDIR" Order="1" />
+          <Publish Event="EndDialog" Value="Return" Order="2" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="300" Y="234" Width="60" Height="18" Cancel="yes" Text="取消">
+          <Publish Event="Reset" Value="0" Order="1" />
+          <Publish Event="EndDialog" Value="Return" Order="2" />
+        </Control>
+        <Control Id="CreditText" Type="Text" X="90" Y="256" Width="270" Height="11" NoPrefix="yes" Text="{\Small}[Credit]" />
+      </Dialog>
+
+      <Dialog Id="FinMaintainDlg" Width="370" Height="270" Title="[ProductName]">
+        <Control Id="Repair" Type="PushButton" ElevationShield="yes" X="164" Y="234" Width="60" Height="18" Text="修复">
+          <Publish Event="ReinstallMode" Value="amus" Order="1" />
+          <Publish Event="Reinstall" Value="ALL" Order="2" />
+          <Publish Event="EndDialog" Value="Return" Order="3" />
+        </Control>
+        <Control Id="Remove" Type="PushButton" ElevationShield="yes" X="232" Y="234" Width="60" Height="18" Text="卸载">
+          <Publish Event="Remove" Value="ALL" Order="1" />
+          <Publish Event="EndDialog" Value="Return" Order="2" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="300" Y="234" Width="60" Height="18" Default="yes" Cancel="yes" Text="取消">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+        <Control Id="Logo" Type="Bitmap" X="0" Y="0" Width="370" Height="74" Text="Banner" />
+        <Control Id="Title" Type="Text" X="20" Y="86" Width="330" Height="22" Transparent="yes" NoPrefix="yes" Text="{\Big}已经安装" />
+        <Control Id="Note" Type="Text" X="20" Y="114" Width="330" Height="64" NoPrefix="yes" Text="卸载只删除程序，不会删除草稿等资料，以免还没上传的内容丢失。要一并清除，请先打开程序，在“软件设定”里点“清除本机资料”。" />
+        <Control Id="Line" Type="Line" X="0" Y="226" Width="370" Height="0" />
+        <Control Id="CreditText" Type="Text" X="90" Y="256" Width="270" Height="11" NoPrefix="yes" Text="{\Small}[Credit]" />
+      </Dialog>
+
+      <Dialog Id="FinProgressDlg" Width="370" Height="270" Title="[ProductName]" Modeless="yes">
+        <Control Id="Cancel" Type="PushButton" X="300" Y="234" Width="60" Height="18" Default="yes" Cancel="yes" Text="取消">
+          <Publish Event="SpawnDialog" Value="FinCancelDlg" />
+        </Control>
+        <Control Id="Logo" Type="Bitmap" X="0" Y="0" Width="370" Height="74" Text="Banner" />
+        <Control Id="Title" Type="Text" X="20" Y="86" Width="330" Height="22" Transparent="yes" NoPrefix="yes" Text="{\Big}请稍候" />
+        <Control Id="ActionText" Type="Text" X="20" Y="122" Width="330" Height="14">
+          <Subscribe Event="ActionText" Attribute="Text" />
+        </Control>
+        <Control Id="Bar" Type="ProgressBar" X="20" Y="140" Width="330" Height="10" Text="进度">
+          <Subscribe Event="SetProgress" Attribute="Progress" />
+        </Control>
+        <Control Id="Line" Type="Line" X="0" Y="226" Width="370" Height="0" />
+        <Control Id="CreditText" Type="Text" X="90" Y="256" Width="270" Height="11" NoPrefix="yes" Text="{\Small}[Credit]" />
+      </Dialog>
+
+      <Dialog Id="FinDoneDlg" Width="370" Height="270" Title="[ProductName]">
+        <Control Id="OK" Type="PushButton" X="300" Y="234" Width="60" Height="18" Default="yes" Cancel="yes" Text="完成">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Logo" Type="Bitmap" X="0" Y="0" Width="370" Height="74" Text="Banner" />
+        <Control Id="Title" Type="Text" X="20" Y="86" Width="330" Height="22" Transparent="yes" NoPrefix="yes" Text="{\Big}已完成" />
+        <Control Id="Note" Type="Text" X="20" Y="114" Width="330" Height="40" Hidden="yes" NoPrefix="yes" Text="从“开始”菜单打开 [ProductName]，第一次打开时选择资料存放位置。" ShowCondition="NOT Installed" />
+        <Control Id="Line" Type="Line" X="0" Y="226" Width="370" Height="0" />
+        <Control Id="CreditText" Type="Text" X="90" Y="256" Width="270" Height="11" NoPrefix="yes" Text="{\Small}[Credit]" />
+      </Dialog>
+
+      <Dialog Id="FinFailedDlg" Width="370" Height="270" Title="[ProductName]">
+        <Control Id="OK" Type="PushButton" X="300" Y="234" Width="60" Height="18" Default="yes" Cancel="yes" Text="关闭">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+        <Control Id="Title" Type="Text" X="20" Y="30" Width="330" Height="22" Transparent="yes" NoPrefix="yes" Text="{\Big}没有完成" />
+        <Control Id="Note" Type="Text" X="20" Y="60" Width="330" Height="40" NoPrefix="yes" Text="出现错误，已恢复到操作之前的状态。请关闭正在运行的财务系统后重试。" />
+        <Control Id="Line" Type="Line" X="0" Y="226" Width="370" Height="0" />
+      </Dialog>
+
+      <Dialog Id="FinStoppedDlg" Width="370" Height="270" Title="[ProductName]">
+        <Control Id="OK" Type="PushButton" X="300" Y="234" Width="60" Height="18" Default="yes" Cancel="yes" Text="关闭">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+        <Control Id="Title" Type="Text" X="20" Y="30" Width="330" Height="22" Transparent="yes" NoPrefix="yes" Text="{\Big}已取消" />
+        <Control Id="Note" Type="Text" X="20" Y="60" Width="330" Height="40" NoPrefix="yes" Text="没有改动你的电脑。" />
+        <Control Id="Line" Type="Line" X="0" Y="226" Width="370" Height="0" />
+      </Dialog>
+
+      <Dialog Id="FinCancelDlg" Width="260" Height="85" Title="[ProductName]">
+        <Control Id="Text" Type="Text" X="20" Y="18" Width="220" Height="26" NoPrefix="yes" Text="确定要取消吗？" />
+        <Control Id="No" Type="PushButton" X="132" Y="57" Width="56" Height="17" Default="yes" Cancel="yes" Text="继续">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Yes" Type="PushButton" X="72" Y="57" Width="56" Height="17" Text="取消">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="FinDiskDlg" Width="260" Height="85" Title="[ProductName]">
+        <Control Id="Text" Type="Text" X="20" Y="18" Width="220" Height="30" NoPrefix="yes" Text="这个磁盘的空间不足，请选择其他位置。" />
+        <Control Id="OK" Type="PushButton" X="102" Y="57" Width="56" Height="17" Default="yes" Cancel="yes" Text="确定">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="FilesInUse" Width="370" Height="270" Title="[ProductName]" KeepModeless="yes">
+        <Control Id="Text" Type="Text" X="20" Y="20" Width="330" Height="30" NoPrefix="yes" Text="以下程序正在使用需要更新的文件，请关闭后点“重试”：" />
+        <Control Id="List" Type="ListBox" X="20" Y="56" Width="330" Height="150" Property="FileInUseProcess" Sunken="yes" TabSkip="yes" />
+        <Control Id="Retry" Type="PushButton" X="300" Y="234" Width="60" Height="18" Default="yes" Cancel="yes" Text="重试">
+          <Publish Event="EndDialog" Value="Retry" />
+        </Control>
+        <Control Id="Ignore" Type="PushButton" X="232" Y="234" Width="60" Height="18" Text="忽略">
+          <Publish Event="EndDialog" Value="Ignore" />
+        </Control>
+        <Control Id="Exit" Type="PushButton" X="164" Y="234" Width="60" Height="18" Text="退出">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <!-- 按钮名称由 Windows Installer 规定，按错误类型只显示其中几个。 -->
+      <Dialog Id="FinErrorDlg" Width="290" Height="105" Title="[ProductName]" ErrorDialog="yes">
+        <Control Id="ErrorText" Type="Text" X="20" Y="12" Width="250" Height="60" TabSkip="no" NoPrefix="yes" Text="出现错误" />
+        <Control Id="Y" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="是"><Publish Event="EndDialog" Value="ErrorYes" /></Control>
+        <Control Id="A" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="中止"><Publish Event="EndDialog" Value="ErrorAbort" /></Control>
+        <Control Id="C" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="取消"><Publish Event="EndDialog" Value="ErrorCancel" /></Control>
+        <Control Id="I" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="忽略"><Publish Event="EndDialog" Value="ErrorIgnore" /></Control>
+        <Control Id="N" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="否"><Publish Event="EndDialog" Value="ErrorNo" /></Control>
+        <Control Id="O" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="确定"><Publish Event="EndDialog" Value="ErrorOk" /></Control>
+        <Control Id="R" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="重试"><Publish Event="EndDialog" Value="ErrorRetry" /></Control>
+      </Dialog>
+
+      <InstallUISequence>
+        <Show Dialog="FinFailedDlg" OnExit="error" />
+        <Show Dialog="FinStoppedDlg" OnExit="cancel" />
+        <Show Dialog="FinDoneDlg" OnExit="success" />
+        <Show Dialog="FinSetupDlg" After="CostFinalize">NOT Installed</Show>
+        <Show Dialog="FinMaintainDlg" After="FinSetupDlg">Installed AND NOT RESUME AND NOT Preselected</Show>
+        <Show Dialog="FinProgressDlg" After="FinMaintainDlg" />
+      </InstallUISequence>
+    </UI>
+  </Fragment>
+</Wix>

@@ -1,5 +1,7 @@
 //! 登录令牌存放在系统钥匙串：macOS 钥匙串、Windows 凭据管理器、Linux Secret Service。
 //! 桌面客户端与命令行工具共用同一条目，按数据目录区分。
+pub mod place;
+
 use std::{path::Path, sync::mpsc::channel, time::Duration};
 
 const SERVICE: &str = "EdUHK Robotics Finance";

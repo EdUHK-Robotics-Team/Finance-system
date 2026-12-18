@@ -5,7 +5,7 @@ fn sample(n_extra: usize) -> Vec<Payment> {
     let sku = |v: &str, q, p: &str| Sku { specs: vec![Spec { name: "规格".into(), value: v.into() }], qty: q, unit_price: Some(p.parse().unwrap()), url: String::new() };
     let mut p = Payment::new("a".into(), Kind::Reimburse, "2026-12-17".parse().unwrap());
     p.seq = Some(34);
-    p.owner_name = "Stephen Zhang".into();
+    p.owner_name = "Steven Zhang".into();
     p.owner_abbr = "STE".into();
     p.products = vec![
         Product { title: "螺母 <304> & 垫片".into(), url: "https://item.taobao.com/1".into(), skus: vec![sku("M2", 10, "0.35"), sku("M3", 20, "0.5")] },

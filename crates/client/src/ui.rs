@@ -1,4 +1,4 @@
-use crate::{lang::{self, t, tr, tr_record, Show}, settings::Prefs, net::{self, Cmd, Msg, Worker}, store::Store, theme::*, tour::{spot_rect, Tour}};
+use crate::{lang::{self, t, tr, tr_record, Show}, settings::{show_logo, team_logo, Prefs}, net::{self, Cmd, Msg, Worker}, store::Store, theme::*, tour::{spot_rect, Tour}};
 use chrono::NaiveDate;
 use eframe::egui::{self, *};
 use finance_core::*;
@@ -53,6 +53,7 @@ pub struct App {
     token: String,
     login: Option<Arc<AtomicBool>>,
     pub confirm_logout: bool,
+    pub confirm_purge: bool,
     /// 等待二次确认的“标记为已报销”。
     confirm_paid: Option<Vec<Payment>>,
     paid_changed: bool,
@@ -83,29 +84,26 @@ fn ai_prompt() -> Option<String> {
 pub fn today() -> NaiveDate { chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap()).date_naive() }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, store: Store) -> Self {
-        install(&cc.egui_ctx);
+    pub fn new(ctx: &Context, store: Store) -> Self {
         let me = store.token().and(store.get("me")).and_then(|m| serde_json::from_str(&m).ok());
         let server = store.get("server").unwrap_or_else(|| option_env!("FINANCE_SERVER_URL").unwrap_or("").into());
         let budget = store.get("budget").and_then(|b| serde_json::from_str(&b).ok()).flatten();
         let categories = store.get("categories").and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_default();
-        let mut prefs: Prefs = store.get("prefs").and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default();
-        // 升级上来的已登录用户不用再看欢迎页。
-        prefs.welcomed |= me.is_some();
-        prefs.apply(&cc.egui_ctx);
+        let prefs: Prefs = store.get("prefs").and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default();
+        prefs.apply(ctx);
         let store = Arc::new(Mutex::new(store));
         let (tx, rx) = channel();
         let (msg_tx, msgs) = channel();
-        let w = Worker { store: store.clone(), tx: msg_tx.clone(), ctx: cc.egui_ctx.clone() };
+        let w = Worker { store: store.clone(), tx: msg_tx.clone(), ctx: ctx.clone() };
         std::thread::spawn(move || w.run(rx));
         let mut a = App {
             store, tx, msgs, msg_tx, me, list: vec![], pending: vec![], page: Page::Mine, back: Page::Mine, edit: None, note: String::new(), bom: None,
             confirm_delete: false, viewer: None, textures: HashMap::new(), fetching: HashSet::new(), fx: HashMap::new(), fx_asked: HashMap::new(),
             fx_alert: None, outdated: None, offline: None, busy: 0, next_sync: Instant::now(), last_sync: None, toasts: vec![], search: String::new(), filter: None,
             picked: BTreeSet::new(), export_status: Status::Approved, export_evidence: true, rate_date: today(), rate_ccy: Currency::Cny,
-            rate_text: String::new(), rate_note: String::new(), server, token: String::new(), login: None, confirm_logout: false, confirm_paid: None, paid_changed: false, reviewed: None, broken: HashSet::new(), paid_checked: false, budget, categories, budget_edit: None, ai_help: false, prefs, new_open: false, tour: None,
-            logo: texture(&cc.egui_ctx, "logo", include_bytes!("../assets/team-logo-medium.png"), 600),
-            emblem: texture(&cc.egui_ctx, "emblem", include_bytes!("../assets/team-emblem.png"), 256),
+            rate_text: String::new(), rate_note: String::new(), server, token: String::new(), login: None, confirm_logout: false, confirm_purge: false, confirm_paid: None, paid_changed: false, reviewed: None, broken: HashSet::new(), paid_checked: false, budget, categories, budget_edit: None, ai_help: false, prefs, new_open: false, tour: None,
+            logo: team_logo(ctx),
+            emblem: texture(ctx, "emblem", include_bytes!("../assets/team-emblem.png"), 256),
         };
         a.reload();
         a
@@ -243,6 +241,7 @@ impl App {
                     self.budget = None;
                     if refused { self.toast(t!("登录已失效，请重新登录。还没上传的内容保留在本机，登录后会继续上传。"), true); } else { self.toast(t!("已退出登录"), false); }
                 }
+                Msg::Purged => ctx.send_viewport_cmd(ViewportCommand::Close),
                 Msg::Done => self.busy = self.busy.saturating_sub(1),
             }
         }
@@ -261,7 +260,7 @@ impl App {
                 Frame::new().fill(pal().card).stroke(Stroke::new(1.0_f32, pal().line)).corner_radius(20).inner_margin(34)
                     .shadow(Shadow { offset: [0, 12], blur: 40, spread: 0, color: Color32::from_black_alpha(18) }).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    self.team_logo(ui);
+                    show_logo(ui, &self.logo);
                     ui.add_space(18.0);
                     ui.label(strong(t!("财务系统"), 24.0));
                     ui.label(muted(t!("报销与采购申请")));
@@ -749,6 +748,19 @@ impl App {
                 });
             });
         }
+        if self.confirm_purge {
+            let unsent = self.list.iter().filter(|x| x.1).count() + self.pending.len();
+            Modal::new("purge".into()).frame(dialog()).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(strong(t!("清除本机资料？"), 18.0));
+                ui.label(t!("会退出登录，删除这台电脑上的资料和设定，然后关闭程序。服务器上的数据和已导出的文件不受影响。"));
+                if unsent > 0 { notice(ui, &t!("还有 {unsent} 项没有上传，清除后会永久丢失。"), pal().red, pal().red_soft); }
+                ui.horizontal(|ui| {
+                    if danger(ui, &with(icon::TRASH, t!("清除并退出"))).clicked() { self.confirm_purge = false; self.send(Cmd::Purge); }
+                    if ui.button(t!("取消")).clicked() { self.confirm_purge = false; }
+                });
+            });
+        }
         if let Some(id) = self.viewer.clone() {
             let key = format!("full:{id}");
             if !self.textures.contains_key(&key) {
@@ -775,7 +787,6 @@ impl eframe::App for App {
         follow(ctx);
         self.pump(ctx);
         if self.me.is_none() {
-            if !self.prefs.welcomed { return self.welcome(ctx); }
             self.login_screen(ctx);
             return self.overlays(ctx);
         }

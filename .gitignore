@@ -19,3 +19,6 @@ finance-export-*.zip
 
 # 安全审查报告含有未修复的漏洞细节，不公开
 /docs/安全审查-*.md
+
+# 本机端到端测试使用的邮箱不进入仓库或构建上下文。
+/crates/server/tests/accounts.local

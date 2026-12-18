@@ -2,6 +2,7 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::NaiveDate;
 use finance_core::*;
+use finance_secret::place::Place;
 use rust_decimal::Decimal;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
@@ -115,10 +116,13 @@ impl Api {
     }
     fn saved_login() -> Result<Self> {
         if let (Ok(base), Ok(token)) = (std::env::var("FINANCE_SERVER"), std::env::var("FINANCE_TOKEN")) { return Ok(Api { base: base.trim_end_matches('/').into(), token }); }
-        // 目录需与 crates/client/src/main.rs 一致。
-        let dir: std::path::PathBuf = std::env::var_os("FINANCE_DATA_DIR").map(Into::into).unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(|| ".".into()).join("EdUHK-Robotics-Finance"));
         let hint = "尚未登录：请队员打开 EdUHK Robotics Finance 桌面客户端并用 Google 登录，然后重试";
-        let c = rusqlite::Connection::open_with_flags(dir.join("cache.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).context(hint)?;
+        let dir = match finance_secret::place::find() {
+            Place::Ready(d) => d,
+            Place::Missing(d) => bail!("找不到本机资料文件夹 {}。如果它在移动硬盘上，请先接上；否则请队员打开桌面客户端重新选择位置", d.display()),
+            Place::Unset => bail!(hint),
+        };
+        let c = rusqlite::Connection::open_with_flags(dir.join(finance_secret::place::DB), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).context(hint)?;
         c.busy_timeout(Duration::from_secs(5))?;
         let get = |k: &str| c.query_row("SELECT value FROM kv WHERE key=?1", [k], |r| r.get::<_, String>(0));
         let base = get("server").context(hint)?;

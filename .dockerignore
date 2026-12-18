@@ -7,3 +7,6 @@ crates/client/assets
 **/.DS_Store
 **/.env
 **/*.db
+
+# 本机端到端测试使用的邮箱不进入仓库或构建上下文。
+crates/server/tests/accounts.local

@@ -92,7 +92,7 @@ async fn home(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Fields>) ->
                 if f(6)? { "off" } else { "" }, s(1)?, s(2)?, s(3)?, ck(f(4)?), ck(f(5)?), ck(f(6)?), if f(7)? { "已绑定" } else { "未登录过" });
         }
         b += r#"</table></section><section><h2>批量添加队员</h2><p>每行一位：<code>邮箱,姓名,缩写(可空),权限(可空，finance / admin)</code></p>
-            <form method="post" action="/do" style="display:block"><textarea name="csv" placeholder="s1234567@s.eduhk.hk,Stephen Zhang,STE,finance"></textarea><br><button name="do" value="import">添加</button></form></section>"#;
+            <form method="post" action="/do" style="display:block"><textarea name="csv" placeholder="finance@example.edu,EdUHK Robotics Team,EDU,finance"></textarea><br><button name="do" value="import">添加</button></form></section>"#;
         b += "<section><h2>报销领域</h2><p>填报时选择，用于预算看板的花销占比。停用后不能再选，旧申请仍显示原名称；改名会同时改变旧申请显示的名称。</p><table><tr><th>名称</th><th>申请</th><th></th><th></th></tr>";
         for (i, k) in db::categories(&c)?.iter().enumerate() {
             let n: i64 = c.query_row("SELECT count(*) FROM payments WHERE category=?1 AND seq IS NOT NULL", [&k.id], |r| r.get(0))?;

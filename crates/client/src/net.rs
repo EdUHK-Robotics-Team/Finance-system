@@ -4,6 +4,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::NaiveDate;
 use finance_core::*;
+use finance_secret::place;
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -30,9 +31,13 @@ pub enum Cmd {
     Export { ids: Vec<String>, dir: PathBuf, evidence: bool },
     MarkPaid(Vec<(String, i64, String)>),
     Logout,
+    Relocate(PathBuf),
+    /// 删除本机全部资料并退出程序。
+    Purge,
 }
 
 pub enum Msg {
+    Purged,
     /// 登录时使用的服务器地址，以及取得的会话。
     LoggedIn(String, Session),
     Synced { me: User, fx_alert: Option<String>, today_rate: RateInfo, budget: Option<Budget>, categories: Vec<Category>, min_client: String },
@@ -212,15 +217,36 @@ impl Worker {
                 for id in &ids { ps.push(self.store.lock().unwrap().payment(id)?.context(t!("找不到申请"))?.0); }
                 ps.sort_by_key(|p| p.seq);
                 let cats: Vec<Category> = self.store.lock().unwrap().get("categories").and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_default();
-                let out = dir.join(format!("Finance-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-                std::fs::create_dir_all(&out)?;
-                std::fs::write(out.join("Finance.xlsx"), excel::export(&ps, &cats)?)?;
-                std::fs::write(out.join("FO_Attachment.docx"), fo_docx::export(&ps)?)?;
-                if evidence {
-                    for p in &ps { std::fs::write(out.join(format!("{}.pdf", p.code().unwrap_or_default())), self.evidence_pdf(p)?)?; }
-                }
+                let name = format!("Finance-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+                let (out, tmp) = (dir.join(&name), dir.join(format!("{name}.partial")));
+                std::fs::create_dir(&tmp)?;
+                let write = || -> Result<()> {
+                    std::fs::write(tmp.join("Finance.xlsx"), excel::export(&ps, &cats)?)?;
+                    std::fs::write(tmp.join("FO_Attachment.docx"), fo_docx::export(&ps)?)?;
+                    if evidence {
+                        for p in &ps { std::fs::write(tmp.join(format!("{}.pdf", p.code().unwrap_or_default())), self.evidence_pdf(p)?)?; }
+                    }
+                    Ok(std::fs::rename(&tmp, &out)?)
+                };
+                // 全部写好才用正式名称；中途失败不留下半份文件。
+                if let Err(e) = write() { let _ = std::fs::remove_dir_all(&tmp); return Err(e); }
                 self.say(Msg::Info(t!("已导出 {} 笔到 {}", ps.len(), out.display())));
                 let _ = open::that_detached(&out);
+                Ok(())
+            }
+            Cmd::Relocate(to) => {
+                let left = self.store.lock().unwrap().relocate(&to, || Ok(place::save(&to)?))?;
+                self.say(match left {
+                    None => Msg::Info(t!("资料已移到 {}", to.display())),
+                    Some(d) => Msg::Error(t!("资料已移到新位置，但旧文件没有删掉，请手动删除：{}", d.display())),
+                });
+                Ok(())
+            }
+            Cmd::Purge => {
+                if let Ok(api) = self.api() { let _ = api.call::<()>("POST", "/api/auth/logout"); }
+                let left = self.store.lock().unwrap().destroy()?;
+                place::forget();
+                match left { None => self.say(Msg::Purged), Some(d) => self.say(Msg::Error(t!("有文件没有删掉，请退出程序后手动删除：{}", d.display()))) }
                 Ok(())
             }
             Cmd::Logout => {
