@@ -73,6 +73,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/sync", get(sync))
         .route("/api/payments/{id}", put(put_payment).delete(delete_payment))
         .route("/api/payments/{id}/action", post(action))
+        .route("/api/payments/{id}/category", put(put_category))
         .route("/api/evidence/{id}", get(get_evidence))
         .route("/api/evidence/{id}", delete(delete_evidence))
         .route("/api/fx", get(get_fx).put(put_fx))
@@ -112,7 +113,7 @@ async fn sync(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Since>) -> 
         let mut st = tx.prepare("SELECT id FROM deleted WHERE rev>?1 AND (owner_id=?2 OR ?3)")?;
         for id in st.query_map(params![q.since, me.id, me.is_finance], |r| r.get::<_, String>(0))? { deleted.push(id?); }
         let budget = if me.is_finance { db::budget(&tx)? } else { None };
-        Ok(Json(SyncResponse { rev: db::meta(&tx, "rev")?.parse()?, epoch: db::meta(&tx, "epoch")?, me, payments, deleted, fx_alert, today_rate, budget, min_client: MIN_CLIENT.into() }))
+        Ok(Json(SyncResponse { rev: db::meta(&tx, "rev")?.parse()?, epoch: db::meta(&tx, "epoch")?, me, payments, deleted, fx_alert, today_rate, budget, categories: db::categories(&tx)?, min_client: MIN_CLIENT.into() }))
     }).await
 }
 
@@ -162,9 +163,37 @@ async fn put_payment(State(a): State<Shared>, h: HeaderMap, Path(id): Path<Strin
         if p.txn_date != n.txn_date || p.currency != n.currency {
             (p.rate, p.rate_source, p.rate_note) = (None, RateSource::Pending, String::new());
         }
+        if n.category.is_some() && n.category != p.category { known_category(&tx, n.category.as_deref().unwrap_or(""))?; }
         p.copy_editable_from(&n);
         p.version += 1;
         db::save(&tx, &p)?;
+        let p = db::payment(&tx, &id)?.context("保存后丢失")?;
+        tx.commit()?;
+        Ok(Json(p))
+    }).await
+}
+
+/// 返回领域名称。停用的也接受：离线的客户端可能还不知道它已停用。
+fn known_category(c: &rusqlite::Connection, id: &str) -> Result<String> {
+    match category_name(&db::categories(c)?, Some(id)) { Some(n) => Ok(n.into()), None => bad("报销领域不存在，请重新选择") }
+}
+
+/// 财务更改领域，已报销的也可以：只影响统计，不影响金额、编号和状态。
+async fn put_category(State(a): State<Shared>, h: HeaderMap, Path(id): Path<String>, Json(n): Json<SetCategory>) -> Res<Json<Payment>> {
+    blocking(move || {
+        let me = user(&a, &bearer(&h))?;
+        if !me.is_finance { return fail(StatusCode::FORBIDDEN, "需要财务权限"); }
+        let mut c = a.db();
+        let tx = c.transaction()?;
+        let Some(mut p) = db::payment(&tx, &id)?.filter(|p| p.status != Status::Draft) else { return fail(StatusCode::NOT_FOUND, "找不到这笔申请") };
+        if p.version != n.version { return fail(StatusCode::CONFLICT, "这笔申请刚刚有更新，请查看最新内容后再操作"); }
+        let to = known_category(&tx, &n.category)?;
+        if p.category.as_deref() == Some(&n.category) { return Ok(Json(p)); }
+        let from = p.category.as_deref().map_or(Ok("未分类".into()), |c| known_category(&tx, c))?;
+        p.category = Some(n.category);
+        p.version += 1;
+        db::save(&tx, &p)?;
+        db::event(&tx, &p.id, &me.name, &format!("更改领域：{from} → {to}"))?;
         let p = db::payment(&tx, &id)?.context("保存后丢失")?;
         tx.commit()?;
         Ok(Json(p))

@@ -62,6 +62,7 @@ pub struct App {
     pub broken: HashSet<String>,
     paid_checked: bool,
     pub budget: Option<Budget>,
+    pub categories: Vec<Category>,
     /// 正在编辑的预算：金额与起始日。
     pub budget_edit: Option<(String, NaiveDate)>,
     pub ai_help: bool,
@@ -87,6 +88,7 @@ impl App {
         let me = store.token().and(store.get("me")).and_then(|m| serde_json::from_str(&m).ok());
         let server = store.get("server").unwrap_or_else(|| option_env!("FINANCE_SERVER_URL").unwrap_or("").into());
         let budget = store.get("budget").and_then(|b| serde_json::from_str(&b).ok()).flatten();
+        let categories = store.get("categories").and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_default();
         let mut prefs: Prefs = store.get("prefs").and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default();
         // 升级上来的已登录用户不用再看欢迎页。
         prefs.welcomed |= me.is_some();
@@ -101,7 +103,7 @@ impl App {
             confirm_delete: false, viewer: None, textures: HashMap::new(), fetching: HashSet::new(), fx: HashMap::new(), fx_asked: HashMap::new(),
             fx_alert: None, outdated: None, offline: None, busy: 0, next_sync: Instant::now(), last_sync: None, toasts: vec![], search: String::new(), filter: None,
             picked: BTreeSet::new(), export_status: Status::Approved, export_evidence: true, rate_date: today(), rate_ccy: Currency::Cny,
-            rate_text: String::new(), rate_note: String::new(), server, token: String::new(), login: None, confirm_logout: false, confirm_paid: None, paid_changed: false, reviewed: None, broken: HashSet::new(), paid_checked: false, budget, budget_edit: None, ai_help: false, prefs, new_open: false, tour: None,
+            rate_text: String::new(), rate_note: String::new(), server, token: String::new(), login: None, confirm_logout: false, confirm_paid: None, paid_changed: false, reviewed: None, broken: HashSet::new(), paid_checked: false, budget, categories, budget_edit: None, ai_help: false, prefs, new_open: false, tour: None,
             logo: texture(&cc.egui_ctx, "logo", include_bytes!("../assets/team-logo-medium.png"), 600),
             emblem: texture(&cc.egui_ctx, "emblem", include_bytes!("../assets/team-emblem.png"), 256),
         };
@@ -206,9 +208,10 @@ impl App {
                     self.reload();
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
-                Msg::Synced { me, fx_alert, today_rate, budget, min_client } => {
+                Msg::Synced { me, fx_alert, today_rate, budget, categories, min_client } => {
                     self.outdated = older_than(env!("CARGO_PKG_VERSION"), &min_client).then_some(min_client);
                     self.budget = budget;
+                    self.categories = categories;
                     self.me = Some(me);
                     if !self.prefs.toured && self.tour.is_none() { self.start_tour(); }
                     self.fx_alert = fx_alert;
@@ -361,6 +364,7 @@ impl App {
                     ui.add(Label::new(strong(lang::title(p), 15.0)).truncate().selectable(false));
                     let mut sub = format!("{}   ·   {}   ·   {}", p.code().unwrap_or_else(|| t!("未编号").into()), lang::platform(p), p.txn_date);
                     if owner { sub = format!("{}   ·   {sub}", p.owner_name); }
+                    if let Some(c) = category_name(&self.categories, p.category.as_deref()) { sub += &format!("   ·   {c}"); }
                     if p.kind == Kind::Purchase { sub += t!("   ·   采购"); }
                     if dirty { sub += t!("   ·   待上传"); }
                     ui.add(Label::new(muted(sub)).truncate().selectable(false));
@@ -473,6 +477,11 @@ impl App {
             ui.label(strong(t!("预算看板"), 24.0));
             if b.is_none() { ui.with_layout(Layout::right_to_left(Align::Center), |ui| if primary(ui, t!("去设置总预算")).clicked() { self.page = Page::Team; }); }
         });
+        // 整页一起滚动：窗口小时，列表不会被上面的卡片挤没。
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.budget_body(ui, b));
+    }
+
+    fn budget_body(&mut self, ui: &mut Ui, b: Option<Budget>) {
         let since = b.as_ref().map(|b| b.since);
         let s = budget_summary(since, self.list.iter().map(|x| &x.0));
         let hk = |d: Decimal| if d < Decimal::ZERO { format!("-HK$ {}", money(-d)) } else { format!("HK$ {}", money(d)) };
@@ -519,6 +528,7 @@ impl App {
                 });
             });
         }
+        self.category_card(ui, &s);
         ui.label(strong(t!("在途账单"), 16.0));
         ui.horizontal_wrapped(|ui| {
             for (st, n, v) in s.stages.iter().filter(|x| x.1 > 0) {
@@ -528,8 +538,49 @@ impl App {
         });
         let open: Vec<_> = self.list.iter().filter(|(p, _)| s.stages.iter().any(|x| x.0 == p.status) && since.is_none_or(|d| p.txn_date >= d)).cloned().collect();
         if open.is_empty() { ui.label(muted(t!("目前没有在途账单。"))); }
-        ScrollArea::vertical().auto_shrink(false).show_rows(ui, 70.0, open.len(), |ui, range| {
-            for (p, d) in &open[range] { self.row(ui, p, *d, true); }
+        for (p, d) in &open { self.row(ui, p, *d, true); }
+    }
+
+    /// 各领域的花销占比：已报销与在途合计。停用的领域有花销时仍列出。
+    fn category_card(&self, ui: &mut Ui, s: &BudgetSummary) {
+        let mut rows = s.categories.clone();
+        for c in self.categories.iter().filter(|c| !c.archived) {
+            if !rows.iter().any(|r| r.id.as_deref() == Some(&c.id)) { rows.push(CategorySpend { id: Some(c.id.clone()), count: 0, paid: Decimal::ZERO, pending: Decimal::ZERO }); }
+        }
+        if rows.is_empty() { return; }
+        let whole = s.paid + s.pending;
+        let ratio = |v: Decimal| if whole > Decimal::ZERO { (v / whole).to_string().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1.0) } else { 0.0 };
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(strong(t!("各领域花销占比"), 16.0));
+                ui.label(muted(t!("已报销 + 在途")));
+            });
+            let names = 170.0;
+            for r in &rows {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(vec2(names, 20.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_min_width(names);
+                        ui.add(Label::new(category_name(&self.categories, r.id.as_deref()).unwrap_or(t!("未分类"))).truncate());
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.allocate_ui_with_layout(vec2(210.0, 20.0), Layout::right_to_left(Align::Center), |ui| {
+                            ui.set_min_width(210.0);
+                            ui.label(strong(format!("{:.1}%", ratio(r.total()) * 100.0), 14.0));
+                            ui.label(muted(format!("HK$ {} · {}", money(r.total()), t!("{} 笔", r.count))));
+                        });
+                        let (bar, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover());
+                        ui.painter().rect_filled(bar, 4, pal().grey_soft);
+                        let mut x = bar.left();
+                        for (v, color) in [(r.paid, pal().part_paid), (r.pending, pal().part_pending)] {
+                            if v <= Decimal::ZERO { continue; }
+                            let w = (ratio(v) * bar.width()).max(3.0).min(bar.right() - x);
+                            ui.painter().rect_filled(Rect::from_min_size(pos2(x, bar.top()), vec2(w, bar.height())), 4, color);
+                            x += w;
+                        }
+                        hit.on_hover_text(t!("已报销 HK$ {}，在途 HK$ {}", money(r.paid), money(r.pending)));
+                    });
+                });
+            }
         });
     }
 

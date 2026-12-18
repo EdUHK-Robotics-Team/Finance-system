@@ -40,6 +40,7 @@ struct Input {
     #[serde(default)] delivery_fee: Decimal,
     #[serde(default)] adjustment: Decimal,
     #[serde(default)] note: String,
+    #[serde(default)] category: Option<String>,
     products: Vec<ProductIn>,
     #[serde(default)] evidence: EvidenceIn,
 }
@@ -71,6 +72,7 @@ fn parse(text: &str) -> Result<(Payment, Vec<String>, EvidenceIn)> {
     p.delivery_fee = i.delivery_fee;
     p.adjustment = i.adjustment;
     p.note = i.note;
+    p.category = i.category.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
     let link = |u: String| if is_url(&u) { u } else { extract_url(&u).unwrap_or(u) };
     p.products = i.products.into_iter().map(|x| Product {
         title: x.title,
@@ -96,7 +98,7 @@ fn view(p: &Payment) -> Value {
             "skus": x.skus.iter().map(|s| json!({"spec": s.spec_text(), "qty": s.qty, "unit_price": s.unit_price, "amount": money(s.amount())})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "delivery_fee": money(p.delivery_fee), "adjustment": money(p.adjustment), "total": round2(p.total()).to_string(),
         "rate": p.rate, "rate_note": p.rate_note, "total_hkd": p.total_hkd(p.rate).map(|d| d.to_string()),
-        "fallback_rate": p.rate_source == RateSource::Fallback, "note": p.note,
+        "fallback_rate": p.rate_source == RateSource::Fallback, "note": p.note, "category": p.category,
         "missing_evidence": p.missing_evidence(), "problems": p.problems(today()).into_iter().chain(p.duplicate_evidence()).collect::<Vec<_>>(), "suggestions": p.suggestions(),
         "last_event": p.events.last(),
     })
@@ -136,6 +138,10 @@ impl Api {
         r.payments.sort_by_key(|p| (p.seq.unwrap_or(i64::MAX), p.rev));
         Ok((r.me, r.payments))
     }
+    /// 可选的报销领域，不含已停用的。
+    fn categories(&self) -> Result<Vec<Category>> {
+        Ok(self.get::<SyncResponse>(&format!("/api/sync?since={}", i64::MAX))?.categories.into_iter().filter(|c| !c.archived).collect())
+    }
     fn find(&self, id: &str) -> Result<Payment> {
         let seq = id.parse::<i64>().ok();
         self.mine()?.1.into_iter().find(|p| p.id == id || (seq.is_some() && p.seq == seq) || p.code().as_deref() == Some(id)).with_context(|| format!("在你的申请里找不到 {id}"))
@@ -161,6 +167,7 @@ fn run(args: &[&str]) -> Result<Value> {
     let verify = "把每个标题逐字与商品页核对，再把全部内容列给队员确认。队员同意后才能 submit";
     match args {
         ["whoami"] => { let (me, _) = Api::open()?.mine()?; Ok(json!({"name": me.name, "email": me.email, "abbr": me.abbr})) }
+        ["categories"] => Ok(json!({"categories": Api::open()?.categories()?.iter().map(|c| json!({"id": c.id, "name": c.name})).collect::<Vec<_>>()})),
         ["check", f] => {
             let (p, problems, ev) = parse(&read(f)?)?;
             images(&[(EvidenceKind::Delivered, &ev.delivered), (EvidenceKind::Payment, &ev.payment), (EvidenceKind::Photo, &ev.photo)])?;
@@ -177,6 +184,11 @@ fn run(args: &[&str]) -> Result<Value> {
             ensure!(problems.is_empty(), "没有保存，请先解决：\n{}", problems.join("\n"));
             let imgs = images(&[(EvidenceKind::Delivered, &ev.delivered), (EvidenceKind::Payment, &ev.payment), (EvidenceKind::Photo, &ev.photo)])?;
             let api = Api::open()?;
+            if let Some(want) = &p.category {
+                let all = api.categories()?;
+                let Some(c) = all.iter().find(|c| c.id == *want || c.name == *want) else { bail!("没有“{want}”这个领域，可选：{}", all.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join("、")) };
+                p.category = Some(c.id.clone());
+            }
             if let Some(id) = old {
                 let mut cur = api.find(id)?;
                 cur.copy_editable_from(&p);

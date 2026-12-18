@@ -50,6 +50,7 @@
 | --- | --- |
 | `kind` | `reimburse` 或 `purchase` |
 | `note` | 这次付款的备注，推荐填写：买了什么、用在哪里。先问队员，不要自己编 |
+| `category` | 报销领域，推荐填写。先用 `categories` 命令查看可选项，填名称或 id；拿不准就问队员 |
 | `platform` | `PDD` 拼多多、`TB` 淘宝、`JD` 京东、`TM` 天猫、`LC` 立创商城 / JLCPCB、`OT` 其他（须填 `platform_other`） |
 | `date` | 付款日期 YYYY-MM-DD，汇率按这一天计算 |
 | `currency` | `CNY` `HKD` `USD` `EUR` `GBP` `JPY` |
@@ -66,6 +67,7 @@
 | 命令 | 作用 |
 | --- | --- |
 | `whoami` | 当前账号 |
+| `categories` | 列出可选的报销领域 |
 | `template` | 输出 JSON 样例 |
 | `check <文件>` | 检查内容，不保存 |
 | `create <文件>` | 建草稿；发现同日期、平台、金额的记录会拒绝，确实是另一笔时加 `--allow-duplicate` |

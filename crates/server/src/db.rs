@@ -62,7 +62,13 @@ pub type Step = fn(&Connection) -> Result<()>;
 /// 规则（详见 docs/开发指南.md）：
 /// - 只能在末尾追加；已发布的项和上面的 SCHEMA 永远不改，测试会核对。
 /// - 只增不删：加表、加列（带默认值），不删列、不改列的含义。旧数据必须原样保留。
-pub const MIGRATIONS: &[Step] = &[];
+pub const MIGRATIONS: &[Step] = &[
+    // 2：报销领域。旧申请为空，即“未分类”。
+    |c| Ok(c.execute_batch("
+        ALTER TABLE payments ADD COLUMN category TEXT NOT NULL DEFAULT '';
+        CREATE TABLE categories(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, pos INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+        INSERT INTO categories(id,name,pos) VALUES('mech','Mech 相关',1),('elec','Elec & Software 相关',2),('daily','日常材料',3);")?),
+];
 
 /// 当前程序使用的数据库版本。
 pub const VERSION: i64 = 1 + MIGRATIONS.len() as i64;
@@ -142,6 +148,22 @@ pub fn set_budget(c: &Connection, b: &Budget) -> Result<()> {
     Ok(())
 }
 
+pub fn categories(c: &Connection) -> Result<Vec<Category>> {
+    let mut st = c.prepare("SELECT id,name,archived FROM categories ORDER BY pos,id")?;
+    let v = st.query_map([], |r| Ok(Category { id: r.get(0)?, name: r.get(1)?, archived: r.get(2)? }))?.collect::<Result<_, _>>()?;
+    Ok(v)
+}
+pub fn check_category_name(s: &str) -> Result<&str> {
+    let s = s.trim();
+    anyhow::ensure!(!s.is_empty() && s.chars().count() <= 30 && !s.contains(char::is_control), "领域名称须为 1–30 个字");
+    Ok(s)
+}
+pub fn add_category(c: &Connection, name: &str) -> Result<()> {
+    let name = check_category_name(name)?;
+    c.execute("INSERT INTO categories(id,name,pos) SELECT ?1,?2,coalesce(max(pos),0)+1 FROM categories", params![uuid::Uuid::new_v4().to_string(), name]).context("这个领域已存在")?;
+    Ok(())
+}
+
 /// 计数器自增。必须在事务内调用。
 pub fn bump(c: &Connection, key: &str) -> Result<i64> {
     Ok(c.query_row("UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key=?1 RETURNING CAST(value AS INTEGER)", [key], |r| r.get(0))?)
@@ -198,6 +220,7 @@ pub fn payments(c: &Connection, cond: &str, args: impl rusqlite::Params) -> Resu
         id: r.get("id")?, kind: parse(r, "kind")?, platform: parse(r, "platform")?, platform_other: r.get("platform_other")?,
         txn_date: parse(r, "txn_date")?, currency: parse(r, "currency")?, pay_method: parse(r, "pay_method")?, card_no: r.get("card_no")?,
         products: vec![], delivery_fee: parse(r, "delivery_fee")?, adjustment: parse(r, "adjustment")?, note: r.get("note")?,
+        category: Some(r.get::<_, String>("category")?).filter(|s| !s.is_empty()),
         owner_id: r.get("owner_id")?, owner_name: r.get("owner_name")?, owner_abbr: r.get("owner_abbr")?, status: parse(r, "status")?,
         seq: r.get("seq")?, rate: parse_opt(r, "rate")?, rate_source: parse(r, "rate_source")?, rate_note: r.get("rate_note")?,
         purchase_approved: r.get("purchase_approved")?, approved_hkd: parse_opt(r, "approved_hkd")?,
@@ -228,12 +251,12 @@ pub fn payment(c: &Connection, id: &str) -> Result<Option<Payment>> {
 /// 写入付款及其商品，分配新的 rev。必须在事务内调用。
 pub fn save(c: &Connection, p: &Payment) -> Result<()> {
     let rev = bump(c, "rev")?;
-    c.execute("INSERT INTO payments(id,owner_id,kind,status,seq,platform,platform_other,txn_date,currency,pay_method,card_no,delivery_fee,adjustment,note,rate,rate_source,rate_note,purchase_approved,approved_hkd,version,rev,updated_at)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
-        ON CONFLICT(id) DO UPDATE SET kind=?3,status=?4,seq=?5,platform=?6,platform_other=?7,txn_date=?8,currency=?9,pay_method=?10,card_no=?11,delivery_fee=?12,adjustment=?13,note=?14,rate=?15,rate_source=?16,rate_note=?17,purchase_approved=?18,approved_hkd=?19,version=?20,rev=?21,updated_at=?22",
+    c.execute("INSERT INTO payments(id,owner_id,kind,status,seq,platform,platform_other,txn_date,currency,pay_method,card_no,delivery_fee,adjustment,note,rate,rate_source,rate_note,purchase_approved,approved_hkd,version,rev,updated_at,category)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
+        ON CONFLICT(id) DO UPDATE SET kind=?3,status=?4,seq=?5,platform=?6,platform_other=?7,txn_date=?8,currency=?9,pay_method=?10,card_no=?11,delivery_fee=?12,adjustment=?13,note=?14,rate=?15,rate_source=?16,rate_note=?17,purchase_approved=?18,approved_hkd=?19,version=?20,rev=?21,updated_at=?22,category=?23",
         params![p.id, p.owner_id, p.kind.code(), p.status.code(), p.seq, p.platform.code(), p.platform_other.trim(), p.txn_date.to_string(),
             p.currency.code(), p.pay_method.code(), p.card_no.trim(), p.delivery_fee.to_string(), p.adjustment.to_string(), p.note.trim(),
-            p.rate.map(|d| d.to_string()), p.rate_source.code(), p.rate_note, p.purchase_approved, p.approved_hkd.map(|d| d.to_string()), p.version, rev, now_str()])?;
+            p.rate.map(|d| d.to_string()), p.rate_source.code(), p.rate_note, p.purchase_approved, p.approved_hkd.map(|d| d.to_string()), p.version, rev, now_str(), p.category.as_deref().unwrap_or("")])?;
     c.execute("DELETE FROM products WHERE payment_id=?1", [&p.id])?;
     for (i, pr) in p.products.iter().enumerate() {
         c.execute("INSERT INTO products VALUES(?1,?2,?3,?4)", params![p.id, i, pr.title.trim(), pr.url.trim()])?;
@@ -307,6 +330,24 @@ mod upgrade_tests {
         assert!(open(&d.join("finance.db")).is_err());
         let c = Connection::open(d.join("finance.db")).unwrap();
         assert_eq!(count(&c, "payments"), 7, "拒绝时不能动数据");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// 0.3.0（数据库版本 2）的样本：领域和申请都要原样读出。
+    #[test]
+    fn reads_everything_written_by_0_3_0() {
+        let d = dir();
+        std::fs::create_dir_all(&d).unwrap();
+        let c = Connection::open(d.join("finance.db")).unwrap();
+        c.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        c.execute_batch(include_str!("../tests/fixtures/v2.sql")).unwrap();
+        let c = upgrade(c, &d.join("b"), MIGRATIONS).unwrap();
+        assert_eq!(categories(&c).unwrap().iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["Mech 相关", "Elec & Software 相关", "日常材料"]);
+        let ps = payments(&c, "1 ORDER BY p.seq", []).unwrap();
+        assert_eq!(ps.len(), 7);
+        assert_eq!(ps.iter().filter(|p| p.category.is_some()).count(), 3);
+        let old: Payment = serde_json::from_str(include_str!("../../core/tests/fixtures/payment-0.3.0.json")).unwrap();
+        assert_eq!((old.category.as_deref(), ps.iter().find(|p| p.id == old.id)), (Some("mech"), Some(&old)));
         std::fs::remove_dir_all(d).unwrap();
     }
 

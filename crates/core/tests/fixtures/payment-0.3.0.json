@@ -1,0 +1,124 @@
+{
+ "id": "f6a7df76-6a46-4ab5-841e-4d944fefb693",
+ "kind": "reimburse",
+ "platform": "TB",
+ "platform_other": "",
+ "txn_date": "2026-12-01",
+ "currency": "CNY",
+ "pay_method": "alipay_hk",
+ "card_no": "",
+ "products": [
+  {
+   "title": "样本：已报销",
+   "url": "https://example.com/item/1",
+   "skus": [
+    {
+     "specs": [
+      {
+       "name": "",
+       "value": "M3"
+      },
+      {
+       "name": "",
+       "value": "10mm"
+      },
+      {
+       "name": "",
+       "value": ""
+      }
+     ],
+     "qty": 10,
+     "unit_price": "0.25",
+     "url": ""
+    },
+    {
+     "specs": [
+      {
+       "name": "规格",
+       "value": "M2"
+      }
+     ],
+     "qty": 4,
+     "unit_price": "0.5",
+     "url": ""
+    }
+   ]
+  },
+  {
+   "title": "第二件商品 【包邮】 全角符号～",
+   "url": "https://example.com/item/2",
+   "skus": [
+    {
+     "specs": [
+      {
+       "name": "",
+       "value": "标准"
+      }
+     ],
+     "qty": 1,
+     "unit_price": "99.9",
+     "url": ""
+    }
+   ]
+  }
+ ],
+ "delivery_fee": "8",
+ "adjustment": "-2.5",
+ "note": "样本备注",
+ "category": "mech",
+ "owner_id": 1,
+ "owner_name": "Chan Tai Man",
+ "owner_abbr": "CHA",
+ "status": "paid",
+ "seq": 1,
+ "rate": "1.0832",
+ "rate_source": "manual",
+ "rate_note": "Lee Siu Ming 录入：fixture",
+ "purchase_approved": false,
+ "approved_hkd": null,
+ "evidence": [
+  {
+   "id": "c895be0f-9c2d-4a13-8baf-637097a7dfc8",
+   "kind": "delivered",
+   "sha256": "ba4d937ef614c52899c72f00aded662ff0d230c48d1410dfcac2591a2347717f",
+   "size": 336
+  },
+  {
+   "id": "f323f051-f1af-4f73-aa63-070e7d3275a3",
+   "kind": "payment",
+   "sha256": "a6296fc0d9aab899e081bb8f5b7bdb9d0c8a0365d0ebece449877c74c58f5df1",
+   "size": 334
+  },
+  {
+   "id": "8efe0eea-768b-4960-9e27-97d26a2842b2",
+   "kind": "photo",
+   "sha256": "2632d9c92d72a73fec16adb6384d33df5ea9af59cf1f0aac5b59f15424d9dd43",
+   "size": 334
+  }
+ ],
+ "events": [
+  {
+   "at": "2026-12-18 06:16:20",
+   "actor": "Chan Tai Man",
+   "text": "提交 → 最终审核，HK$119.05，汇率 1.0832（Lee Siu Ming 录入：fixture）"
+  },
+  {
+   "at": "2026-12-18 06:16:20",
+   "actor": "Lee Siu Ming",
+   "text": "通过"
+  },
+  {
+   "at": "2026-12-18 06:16:20",
+   "actor": "Lee Siu Ming",
+   "text": "标记为已报销"
+  },
+  {
+   "at": "2026-12-18 19:31:28",
+   "actor": "Lee Siu Ming",
+   "text": "更改领域：未分类 → Mech 相关"
+  }
+ ],
+ "version": 5,
+ "rev": 31,
+ "updated_at": "2026-12-18 19:31:28"
+}

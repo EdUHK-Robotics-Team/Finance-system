@@ -202,6 +202,28 @@ fn full_workflow() {
     let sum = budget_summary(None, &r.payments);
     assert!(sum.paid > "0".parse().unwrap() && sum.pending_count == 1, "{sum:?}");
 
+    // 领域：默认三个；财务可更正已报销的申请，旧客户端保存时不会清掉
+    let cats = sync(&ste, 0).categories;
+    assert_eq!(cats.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["mech", "elec", "daily"]);
+    let cat = |t: &str, p: &Payment, c: &str| req(&s, t, "PUT", &format!("/api/payments/{}/category", p.id), Some(json!({"category": c, "version": p.version})));
+    assert_eq!(cat(&ste, &p, "mech").0, 403);
+    assert_eq!(cat(&fin, &p, "nope").0, 422);
+    let tagged = pay(cat(&fin, &p, "mech").1);
+    assert_eq!((tagged.category.as_deref(), tagged.status, tagged.code(), tagged.total_hkd(tagged.rate)), (Some("mech"), Status::Paid, p.code(), p.total_hkd(p.rate)));
+    assert_eq!(cat(&fin, &p, "elec").0, 409, "旧版本不能覆盖");
+    let mut x = draft(Kind::Reimburse);
+    x.category = Some("nope".into());
+    let path = format!("/api/payments/{}", x.id);
+    assert_eq!(req(&s, &ste, "PUT", &path, Some(json!(x))).0, 422);
+    x.category = Some("elec".into());
+    let x = pay(req(&s, &ste, "PUT", &path, Some(json!(x))).1);
+    assert_eq!(cat(&fin, &x, "mech").0, 404, "草稿对财务不可见");
+    let mut v = json!(x);
+    v.as_object_mut().unwrap().remove("category");
+    let x = pay(req(&s, &ste, "PUT", &path, Some(v)).1);
+    assert_eq!(x.category.as_deref(), Some("elec"));
+    assert_eq!(req(&s, &ste, "DELETE", &path, None).0, 200);
+
     // 别人不能用相同的 ID 覆盖已有申请
     let mut clash = draft(Kind::Reimburse);
     clash.id = p.id.clone();
@@ -273,6 +295,17 @@ fn full_workflow() {
     let r = agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(&[("do", "import"), ("csv", "new@s.eduhk.hk,Steven Zhang\n")]).unwrap();
     assert_eq!(r.status(), 303);
     assert!(agent.get(&format!("{}/", s.admin)).set("Cookie", &cookie).call().unwrap().into_string().unwrap().contains("value=\"STZ\""));
+    // 领域：添加、改名、停用；重名和空名称不生效
+    let form = |f: &[(&str, &str)]| assert_eq!(agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(f).unwrap().status(), 303);
+    form(&[("do", "add-category"), ("name", "比赛 <差旅>")]);
+    form(&[("do", "add-category"), ("name", "日常材料")]);
+    form(&[("do", "add-category"), ("name", " ")]);
+    form(&[("do", "category"), ("id", "mech"), ("name", "机械"), ("archived", "on")]);
+    form(&[("do", "category"), ("id", "elec"), ("name", "日常材料")]);
+    let cats: Vec<_> = sync(&ste, 0).categories.into_iter().map(|c| (c.name, c.archived)).collect();
+    assert_eq!(cats, [("机械".into(), true), ("Elec & Software 相关".into(), false), ("日常材料".into(), false), ("比赛 <差旅>".to_string(), false)]);
+    let home = agent.get(&format!("{}/", s.admin)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
+    assert!(home.contains("比赛 &lt;差旅&gt;") && !home.contains("<差旅>"));
     let mut zip = vec![];
     agent.post(&format!("{}/export", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).call().unwrap().into_reader().read_to_end(&mut zip).unwrap();
     let file = s.dir.join("export.zip");
@@ -297,6 +330,26 @@ fn full_workflow() {
     let dir = s.dir.clone();
     drop(s);
     run(&dir, &["restore", file.to_str().unwrap()]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 升级前留下的备份，升级后仍要能恢复。
+#[test]
+fn restores_backup_from_older_version() {
+    let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("finance-old.db");
+    let c = rusqlite::Connection::open(&old).unwrap();
+    c.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+    c.execute_batch(include_str!("fixtures/v1.sql")).unwrap();
+    // 样本没有附带图片文件
+    c.execute("DELETE FROM evidence", []).unwrap();
+    drop(c);
+    let o = cmd(&dir, "http://127.0.0.1:1").args(["restore", old.to_str().unwrap()]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let c = rusqlite::Connection::open(dir.join("data/finance.db")).unwrap();
+    assert_eq!(c.query_row("SELECT count(*) FROM payments WHERE category=''", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
+    drop(c);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
