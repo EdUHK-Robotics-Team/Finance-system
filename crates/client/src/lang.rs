@@ -15,10 +15,20 @@ pub fn tr_record(s: &str) -> String {
     const MANUAL: &str = " 录入：";
     if !trad() { return s.into(); }
     match (s.find(MANUAL), s.find('：')) {
-        // “…（姓名 录入：来源）”：括号前是系统文字，姓名和来源不动。
-        (Some(m), _) => { let i = s[..m].rfind('（').unwrap_or(0); format!("{}{}", tr(&s[..i]), s[i..].replacen(MANUAL, " 錄入：", 1)) }
-        (None, Some(i)) => format!("{}{}", tr(&s[..i]), &s[i..]),
+        // “汇率 1.17（姓名 录入：来源）”：括号前是系统文字，姓名和来源不动。姓名本身可能带括号，所以只认数字后面的那个。
+        // 冒号若更早出现，后面就是人写的原因，里面碰巧有“录入：”也不能当成系统文字。
+        (Some(m), Some(c)) if c > m => { let i = s[..m].match_indices('（').map(|x| x.0).find(|&i| s[..i].ends_with(|c: char| c.is_ascii_digit())).unwrap_or(0); format!("{}{}", tr(&s[..i]), s[i..].replacen(MANUAL, " 錄入：", 1)) }
+        (_, Some(i)) => format!("{}{}", tr(&s[..i]), &s[i..]),
         _ => tr(s),
+    }
+}
+
+/// BOM 中跳过的行。元件名和数量来自用户的文件，保持原样。
+pub fn skipped(w: &bom::Skipped) -> String {
+    let line = w.line;
+    match &w.bad_qty {
+        None => t!("第 {line} 行没有型号或商品编号，已跳过"),
+        Some((part, qty)) => t!("第 {line} 行（{part}）数量无效：“{qty}”，已跳过"),
     }
 }
 
@@ -44,6 +54,12 @@ mod tests {
         assert_eq!(t!("“{name}”没有保存到服务器：{}", "张三"), "“304不锈钢内六角螺丝钉【包邮】”沒有儲存到伺服器：张三");
         assert_eq!(tr_record("退回修改：发票抬头不对"), "退回修改：发票抬头不对");
         assert_eq!(tr_record("提交 → 最终审核，汇率 1.17（张三 录入：汇丰截图）"), "提交 → 最終審核，匯率 1.17（张三 錄入：汇丰截图）");
+        // 人写的原因里碰巧有“录入：”，或姓名带括号，也不能转。
+        assert_eq!(tr_record("退回修改：发票抬头不对（见张三 录入：备注）"), "退回修改：发票抬头不对（见张三 录入：备注）");
+        assert_eq!(tr_record("提交 → 最终审核，汇率 1.17（张伟（财务） 录入：汇丰截图）"), "提交 → 最終審核，匯率 1.17（张伟（财务） 錄入：汇丰截图）");
+        assert_eq!(tr_record("张伟（财务） 录入：汇丰截图"), "张伟（财务） 錄入：汇丰截图");
+        let w = bom::Skipped { line: 3, bad_qty: Some(("贴片电阻".into(), "两个".into())) };
+        assert_eq!(skipped(&w), "第 3 行（贴片电阻）數量無效：“两个”，已跳過");
         let mut p = Payment::new("x".into(), Kind::Reimburse, "2026-12-18".parse().unwrap());
         p.products[0].title = name.into();
         assert_eq!(title(&p), name);

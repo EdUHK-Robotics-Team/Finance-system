@@ -244,7 +244,7 @@ fn run(args: &[&str]) -> Result<Value> {
             let b = bom::parse(&name, &std::fs::read(f).with_context(|| format!("无法读取 {f}"))?)?;
             let p = bom::to_product(&name, &b, n);
             let skus: Vec<_> = p.skus.iter().map(|s| json!({"specs": s.specs.iter().filter(|x| !x.value.is_empty()).collect::<Vec<_>>(), "qty": s.qty, "unit_price": s.unit_price, "url": s.url})).collect();
-            Ok(json!({"products": [{"title": p.title, "title_verbatim": true, "url": p.url, "skus": skus}], "warnings": b.warnings,
+            Ok(json!({"products": [{"title": p.title, "title_verbatim": true, "url": p.url, "skus": skus}], "warnings": b.warnings.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
                 "missing_prices": b.rows.iter().filter(|r| r.unit_price.is_none()).count(), "next": "unit_price 为 null 的要按订单补上，不能估算"}))
         }
         ["rate", d, c] => {

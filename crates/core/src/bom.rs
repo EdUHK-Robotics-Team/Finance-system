@@ -20,7 +20,7 @@ pub struct BomRow {
 pub struct Bom {
     pub rows: Vec<BomRow>,
     /// 无法识别而跳过的行，必须展示给用户。
-    pub warnings: Vec<String>,
+    pub warnings: Vec<Skipped>,
 }
 
 #[derive(Default)]
@@ -152,6 +152,23 @@ fn grid(name: &str, bytes: &[u8]) -> Result<Vec<Vec<String>>> {
     Ok(g.0)
 }
 
+/// 跳过的一行。元件名和数量是用户文件里的原文，与提示文字分开存放，界面转繁体时才不会改到它们。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Skipped {
+    pub line: usize,
+    /// 数量无效时的（元件名，数量原文）；None 表示没有型号或商品编号。
+    pub bad_qty: Option<(String, String)>,
+}
+
+impl std::fmt::Display for Skipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match &self.bad_qty {
+            None => write!(f, "第 {} 行没有型号或商品编号，已跳过", self.line),
+            Some((part, qty)) => write!(f, "第 {} 行（{part}）数量无效：“{qty}”，已跳过", self.line),
+        }
+    }
+}
+
 pub fn parse(file_name: &str, bytes: &[u8]) -> Result<Bom> {
     // 解析库遇到畸形文件时可能 panic，转成普通错误，不让整个程序退出。
     std::panic::catch_unwind(|| parse_inner(file_name, bytes)).unwrap_or_else(|_| bail!("无法识别这个文件，内容可能已损坏"))
@@ -172,7 +189,7 @@ fn parse_inner(file_name: &str, bytes: &[u8]) -> Result<Bom> {
         let designator = get(cols.designator);
         let line = i + 1;
         if part.is_empty() && lcsc.is_empty() {
-            warnings.push(format!("第 {line} 行没有型号或商品编号，已跳过"));
+            warnings.push(Skipped { line, bad_qty: None });
             continue;
         }
         let refs = designator.split([',', '，', ' ', ';']).filter(|s| !s.is_empty()).count() as u32;
@@ -183,7 +200,7 @@ fn parse_inner(file_name: &str, bytes: &[u8]) -> Result<Bom> {
             _ => 0,
         };
         if qty == 0 {
-            warnings.push(format!("第 {line} 行（{}）数量无效：“{qty_text}”，已跳过", if part.is_empty() { &lcsc } else { &part }));
+            warnings.push(Skipped { line, bad_qty: Some((if part.is_empty() { lcsc } else { part }, qty_text)) });
             continue;
         }
         let unit_price = number(&get(cols.price))
@@ -239,7 +256,7 @@ mod tests {
         assert_eq!(bom.rows.len(), 2);
         assert_eq!((bom.rows[0].part.as_str(), bom.rows[0].qty, bom.rows[0].lcsc.as_str()), ("CC0603KRX7R9BB104", 2, "C14663"));
         assert_eq!((bom.rows[1].part.as_str(), bom.rows[1].qty), ("10k", 3));
-        assert_eq!(bom.warnings.len(), 1);
+        assert_eq!(bom.warnings, [Skipped { line: 5, bad_qty: Some(("X".into(), "abc".into())) }]);
         let p = to_product("BOM_Board1.csv", &bom, 5);
         assert_eq!(p.skus[0].qty, 10);
         assert!(p.skus[0].url.ends_with("k=C14663"));

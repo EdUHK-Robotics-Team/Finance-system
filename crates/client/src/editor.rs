@@ -402,7 +402,7 @@ impl App {
             ui.horizontal(|ui| { ui.label(t!("数量乘以")); ui.add(DragValue::new(&mut b.boards).range(1..=1000)); ui.label(t!("套")); });
             let unpriced = b.bom.rows.iter().filter(|r| r.unit_price.is_none()).count();
             if unpriced > 0 { notice(ui, &t!("{unpriced} 种元器件在 BOM 中没有单价，导入后需要补填。立创商城的订单导出表带有单价，可直接使用。"), pal().amber, pal().amber_soft); }
-            for w in b.bom.warnings.iter().take(6) { ui.label(RichText::new(tr(w)).size(12.5).color(pal().amber)); }
+            for w in b.bom.warnings.iter().take(6) { ui.label(RichText::new(lang::skipped(w)).size(12.5).color(pal().amber)); }
             if b.bom.warnings.len() > 6 { ui.label(muted(t!("…另有 {} 行被跳过", b.bom.warnings.len() - 6))); }
             ScrollArea::both().max_height(300.0).show(ui, |ui| Grid::new("bomgrid").striped(true).spacing(vec2(16.0, 6.0)).show(ui, |ui| {
                 for h in [t!("型号"), t!("封装"), t!("立创编号"), t!("位号"), t!("数量"), t!("单价")] { ui.label(muted(h)); }
