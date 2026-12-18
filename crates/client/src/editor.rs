@@ -107,7 +107,7 @@ impl App {
                 ui.horizontal(|ui| {
                     label(ui, t!("购买链接"));
                     let auto = pr.url.is_empty() && pr.skus.iter().all(|s| !s.url.is_empty());
-                    let r = ui.add(field(&mut pr.url).hint_text(if auto { t!("每个元器件已有立创商城链接") } else { t!("粘贴链接或整段分享口令") }).desired_width(f32::INFINITY));
+                    let r = ui.add(field(&mut pr.url).hint_text(if auto { t!("每个元器件已有立创商城链接") } else { t!("推荐填写：粘贴链接或整段分享口令；已下架可留空") }).desired_width(f32::INFINITY));
                     if r.changed() && !is_url(&pr.url) { if let Some(u) = extract_url(&pr.url) { pr.url = u; } }
                 });
                 ui.add_space(4.0);
@@ -308,6 +308,7 @@ impl App {
                     for x in problems.iter().take(8) { ui.label(RichText::new(format!("· {}", tr(x))).size(12.5).color(pal().amber)); }
                     if problems.len() > 8 { ui.label(muted(t!("…以及另外 {} 项", problems.len() - 8))); }
                 }
+                for x in p.suggestions().iter().take(4) { ui.label(muted(format!("· {}", tr(x)))); }
                 if !buying && !missing.is_empty() { ui.label(muted(format!("{}：{}", if blocked { t!("还缺少凭证") } else { t!("可以先提交取得编号，之后再补凭证") }, missing.join("、")))); }
                 if p.status == Status::Draft && p.seq.is_none() {
                     if !self.confirm_delete { if ui.small_button(t!("删除草稿")).clicked() { self.confirm_delete = true; } }

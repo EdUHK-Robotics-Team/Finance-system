@@ -426,9 +426,9 @@ impl Payment {
             if looks_truncated(&p.title) {
                 e.push(format!("{at}：Title 以省略号结尾，请填写商品页上的完整标题"));
             }
-            let has_url = is_url(&p.url) || (!p.skus.is_empty() && p.skus.iter().all(|s| is_url(&s.url)));
-            if !has_url && (self.platform != Platform::Other || !p.url.trim().is_empty()) {
-                e.push(format!("{at}：请填写有效的购买链接（http/https）"));
+            // 商品可能已下架，所以链接可以留空；但填了就必须能用，免得把别的文字当成链接。
+            if !p.url.trim().is_empty() && !is_url(&p.url) {
+                e.push(format!("{at}：购买链接无效，请更正（http/https）或留空"));
             }
             if p.skus.is_empty() {
                 e.push(format!("{at}：至少需要一个型号"));
@@ -455,6 +455,14 @@ impl Payment {
             e.push("付款合计必须大于 0".into());
         }
         e
+    }
+
+    /// 推荐填写但不阻止提交的内容。
+    pub fn suggestions(&self) -> Vec<String> {
+        self.products.iter().enumerate()
+            .filter(|(_, p)| p.url.trim().is_empty() && (p.skus.is_empty() || p.skus.iter().any(|s| !is_url(&s.url))))
+            .map(|(i, _)| format!("商品 {}：推荐填写购买链接，方便财务核对；商品已下架可以留空", i + 1))
+            .collect()
     }
 
     /// 状态机。返回执行动作后的状态，或说明为什么不能执行。
@@ -747,6 +755,20 @@ mod tests {
         p.pay_method = PayMethod::Card;
         p.products[1].title = "大疆 M2006 直流无刷减速电…".into();
         assert_eq!(p.problems(today).len(), 4);
+    }
+    #[test]
+    fn product_link_is_recommended_not_required() {
+        let today = "2026-12-17".parse().unwrap();
+        let mut p = sample();
+        assert!(p.suggestions().is_empty());
+        p.products[0].url = " ".into();
+        assert!(p.problems(today).is_empty(), "没有链接也能提交：{:?}", p.problems(today));
+        assert_eq!(p.suggestions().len(), 1);
+        assert!(p.suggestions()[0].starts_with("商品 1："));
+        for s in &mut p.products[0].skus { s.url = "https://a.com/sku".into(); }
+        assert!(p.suggestions().is_empty(), "每个型号都有链接时不必再提醒");
+        p.products[0].url = "已下架".into();
+        assert_eq!(p.problems(today).len(), 1, "填了就必须是有效链接");
     }
     #[test]
     fn abbreviations() {
