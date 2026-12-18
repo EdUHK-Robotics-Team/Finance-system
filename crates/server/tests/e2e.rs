@@ -425,6 +425,45 @@ fn console_two_step_login() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// 停用后旧登录永久失效；卡号在落库前只留后四位。
+#[test]
+fn disabled_logins_stay_dead_and_cards_are_trimmed() {
+    let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
+    let up = Arc::new(Mutex::new(true));
+    let fx = fake_hsbc(up.clone());
+    run(&dir, &["add-user", "bob@s.eduhk.hk", "Bob Lee"]);
+    run(&dir, &["add-user", "adm@s.eduhk.hk", "Ada Wong", "admin"]);
+    let bob = run(&dir, &["client-token", "bob@s.eduhk.hk"]);
+    let s = start(dir.clone(), up, fx);
+
+    let mut d = draft(Kind::Reimburse);
+    (d.pay_method, d.card_no) = (PayMethod::Card, "0000 1111 2222 3456".into());
+    let path = format!("/api/payments/{}", d.id);
+    let mut p = pay(req(&s, &bob, "PUT", &path, Some(json!(d))).1);
+    let first = p.card_no.clone();
+    p.pay_method = PayMethod::AlipayHk;
+    let second = pay(req(&s, &bob, "PUT", &path, Some(json!(p))).1).card_no;
+
+    let tok = run(&dir, &["admin-token", "adm@s.eduhk.hk"]);
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
+    let r = agent.post(&format!("{}/login", s.admin)).set("Origin", &s.admin).send_form(&[("token", &tok)]).unwrap();
+    let cookie = r.header("set-cookie").unwrap().split(';').next().unwrap().to_string();
+    let id = p.owner_id.to_string();
+    let save = |extra: &[(&str, &str)]| {
+        let form: Vec<_> = [("do", "save"), ("id", id.as_str()), ("name", "Bob Lee"), ("abbr", "BOB")].into_iter().chain(extra.iter().copied()).collect();
+        assert_eq!(agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(&form).unwrap().status(), 303);
+    };
+    save(&[("finance", "on")]);
+    assert_eq!(req(&s, &bob, "GET", "/api/sync", None).0, 200, "改权限不影响登录");
+    save(&[("disabled", "on")]);
+    assert_eq!(req(&s, &bob, "GET", "/api/sync", None).0, 401);
+    save(&[]);
+    let revived = req(&s, &bob, "GET", "/api/sync", None).0;
+    assert_eq!((first.as_str(), second.as_str(), revived), ("3456", "", 401));
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// 升级前留下的备份，升级后仍要能恢复。
 #[test]
 fn restores_backup_from_older_version() {

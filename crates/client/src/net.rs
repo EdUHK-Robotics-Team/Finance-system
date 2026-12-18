@@ -1,5 +1,5 @@
 //! 后台线程：同步、登录、压缩与导出。界面线程从不等待网络。
-use crate::{lang::{self, t, tr, Show}, store::Store};
+use crate::{lang::{self, t, tr, Show}, store::{sha256, Store}};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::NaiveDate;
@@ -21,7 +21,7 @@ pub enum Cmd {
     Delete(String),
     AddEvidence { payment: String, kind: EvidenceKind, files: Vec<PathBuf> },
     DeleteEvidence(String),
-    FetchEvidence(String),
+    FetchEvidence(EvidenceMeta),
     Fx(NaiveDate, Currency),
     ManualRate(ManualRate),
     SetBudget(Budget),
@@ -33,7 +33,8 @@ pub enum Cmd {
 }
 
 pub enum Msg {
-    LoggedIn(Session),
+    /// 登录时使用的服务器地址，以及取得的会话。
+    LoggedIn(String, Session),
     Synced { me: User, fx_alert: Option<String>, today_rate: RateInfo, budget: Option<Budget>, categories: Vec<Category>, min_client: String },
     /// 本人刚完成的操作带来的新内容，不需要重新核对。
     Acted(String, String),
@@ -79,13 +80,21 @@ impl Api {
     fn send<T: DeserializeOwned>(&self, method: &str, path: &str, body: impl Serialize) -> Result<T> { Ok(Self::check(self.req(method, path).send_json(body))?.into_json()?) }
 }
 
+pub fn insecure() -> &'static str { t!("服务器地址没有加密，已停止连接。请改用 https:// 开头的地址登录") }
+
 pub struct Worker { pub store: Arc<Mutex<Store>>, pub tx: Sender<Msg>, pub ctx: eframe::egui::Context }
 
 impl Worker {
     fn say(&self, m: Msg) { let _ = self.tx.send(m); self.ctx.request_repaint(); }
     fn api(&self) -> Result<Api> {
         let s = self.store.lock().unwrap();
-        Ok(Api::new(&s.get("server").context(t!("尚未登录"))?, &s.token().context(t!("尚未登录"))?))
+        let (server, token) = (s.get("server").context(t!("尚未登录"))?, s.token().context(t!("尚未登录"))?);
+        if !server_ok(&server) {
+            // 按登录失效处理：不再发送令牌，未上传的内容保留到重新登录。
+            self.say(Msg::Error(insecure().into()));
+            return Err(Refused(401, insecure().into()).into());
+        }
+        Ok(Api::new(&server, &token))
     }
 
     pub fn run(self, rx: Receiver<Cmd>) {
@@ -184,7 +193,7 @@ impl Worker {
                 self.say(Msg::Changed);
                 Ok(())
             }
-            Cmd::FetchEvidence(id) => { self.blob(&id)?; self.say(Msg::Evidence(id)); Ok(()) }
+            Cmd::FetchEvidence(e) => { self.blob(&e)?; self.say(Msg::Evidence(e.sha256)); Ok(()) }
             Cmd::Fx(date, ccy) => { self.say(Msg::Fx(self.api()?.call("GET", &format!("/api/fx?date={date}&currency={}", ccy.code()))?)); Ok(()) }
             Cmd::ManualRate(m) => {
                 let n: usize = self.api()?.send("PUT", "/api/fx", &m)?;
@@ -241,11 +250,13 @@ impl Worker {
         Ok(())
     }
 
-    fn blob(&self, id: &str) -> Result<Vec<u8>> {
-        if let Some(b) = self.store.lock().unwrap().blob(id) { return Ok(b); }
+    /// 取得的图片必须与申请记录里的 SHA-256 一致，财务看到的才是服务器会批准的那张。
+    fn blob(&self, e: &EvidenceMeta) -> Result<Vec<u8>> {
+        if let Some(b) = self.store.lock().unwrap().blob(&e.sha256) { return Ok(b); }
         let mut b = vec![];
-        Api::check(self.api()?.req("GET", &format!("/api/evidence/{id}")).call())?.into_reader().take(20_000_000).read_to_end(&mut b)?;
-        self.store.lock().unwrap().put_blob(id, &b)?;
+        Api::check(self.api()?.req("GET", &format!("/api/evidence/{}", e.id)).call())?.into_reader().take(20_000_000).read_to_end(&mut b)?;
+        if sha256(&b) != e.sha256 { bail!("{}", t!("收到的图片与记录不符，请同步后重试")); }
+        self.store.lock().unwrap().put_blob(&b)?;
         Ok(b)
     }
 
@@ -254,7 +265,7 @@ impl Worker {
         for k in EvidenceKind::ALL {
             let title = match k { EvidenceKind::Delivered => "Delivery status", EvidenceKind::Payment => "Payment record", EvidenceKind::Photo => "Item photo" };
             for e in p.evidence.iter().filter(|e| e.kind == *k) {
-                pages.push((format!("{}   {title}", p.code().unwrap_or_default()), self.blob(&e.id)?));
+                pages.push((format!("{}   {title}", p.code().unwrap_or_default()), self.blob(e)?));
             }
         }
         if pages.is_empty() { bail!("{}", t!("“{}”没有已上传的凭证图片", lang::title(p))); }
@@ -301,7 +312,7 @@ impl Worker {
                 Ok(r) => {
                     let p: Payment = r.into_json()?;
                     let s = self.store.lock().unwrap();
-                    s.put_blob(&e.id, &e.jpeg)?;
+                    s.put_blob(&e.jpeg)?;
                     s.drop_pending(&e.id)?;
                     s.pulled(&p)?;
                 }
@@ -360,6 +371,7 @@ fn unescape(s: &str) -> String {
 
 /// 在系统浏览器里登录 Google，经 127.0.0.1 回调取回授权码，再交给服务器换取会话。
 pub fn google_login(server: &str, cancel: &AtomicBool) -> Result<Session> {
+    if !server_ok(server) { bail!("{}", insecure()); }
     let api = Api::new(server, "");
     let cfg: AuthConfig = api.call("GET", "/api/auth/config")?;
     if cfg.client_id.is_empty() { bail!("{}", t!("服务器尚未配置 Google 登录，请联系管理员")); }
@@ -377,6 +389,7 @@ pub fn google_login(server: &str, cancel: &AtomicBool) -> Result<Session> {
 
 /// 应急口令：先向服务器确认身份，再改动本机数据。
 pub fn token_login(server: &str, token: &str) -> Result<Session> {
+    if !server_ok(server) { bail!("{}", insecure()); }
     let r: SyncResponse = Api::new(server, token).call("GET", &format!("/api/sync?since={}", i64::MAX))?;
     Ok(Session { token: token.into(), user: r.me })
 }
@@ -475,6 +488,38 @@ mod tests {
         notes.sort();
         assert_eq!(notes, ["[冲突副本] 本机改的", "别的电脑改的"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// 同一个编号换了图片时，必须重新下载；内容与记录不符的不能显示，也不能缓存。
+    #[test]
+    fn evidence_is_matched_by_content_not_by_id() {
+        std::env::set_var("FINANCE_NO_KEYCHAIN", "1");
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || for (i, s) in l.incoming().enumerate() {
+            let mut s = s.unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            loop { let mut h = String::new(); r.read_line(&mut h).unwrap(); if h.trim().is_empty() { break; } }
+            let body = ["old", "new", "bad"][i];
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{body}");
+        });
+        let path = std::env::temp_dir().join(format!("{}.db", uuid::Uuid::new_v4()));
+        let mut store = Store::open(&path).unwrap();
+        let me = User { id: 1, email: "a@x.hk".into(), name: "A".into(), abbr: "A".into(), is_finance: true, is_admin: false };
+        store.sign_in(&base, &me, "t").unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let w = Worker { store: Arc::new(Mutex::new(store)), tx, ctx: Default::default() };
+        let e = |b: &[u8]| EvidenceMeta { id: "same".into(), kind: EvidenceKind::Photo, sha256: sha256(b), size: 3 };
+        assert_eq!(w.blob(&e(b"old")).unwrap(), b"old");
+        assert_eq!(w.blob(&e(b"new")).unwrap(), b"new");
+        assert!(w.blob(&e(b"xyz")).is_err());
+        assert!(w.store.lock().unwrap().blob(&sha256(b"bad")).is_none());
+        assert_eq!(w.blob(&e(b"old")).unwrap(), b"old", "缓存仍可离线使用");
+
+        // 旧设定里的未加密地址：不发送令牌，按登录失效处理
+        w.store.lock().unwrap().set("server", "http://192.0.2.1").unwrap();
+        assert_eq!(w.api().err().and_then(|e| code(&e)), Some(401));
+        assert!(token_login("http://192.0.2.1", "t").is_err_and(|e| e.to_string() == insecure()));
+        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn loopback_callback() {

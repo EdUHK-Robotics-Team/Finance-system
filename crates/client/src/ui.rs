@@ -169,6 +169,7 @@ impl App {
         if let Some((last, _)) = self.list.iter().find(|x| x.0.owner_id == me.id && x.0.seq.is_some()) {
             (p.platform, p.pay_method, p.card_no, p.currency) = (last.platform, last.pay_method, last.card_no.clone(), last.currency);
             p.platform_other = last.platform_other.clone();
+            p.tidy_card();
         }
         let id = p.id.clone();
         self.edit = Some(p);
@@ -196,7 +197,9 @@ impl App {
     fn pump(&mut self, ctx: &Context) {
         while let Ok(m) = self.msgs.try_recv() {
             match m {
-                Msg::LoggedIn(s) => {
+                Msg::LoggedIn(server, s) => {
+                    // 以发起登录时的地址为准：等待期间输入框可能被改过，令牌不能发给别的服务器。
+                    self.server = server;
                     self.login = None;
                     let r = self.store.lock().unwrap().sign_in(&self.server, &s.user, &s.token);
                     if let Err(e) = r { self.toast(t!("无法保存登录状态：{e}"), true); }
@@ -262,8 +265,8 @@ impl App {
                         ui.label(muted(t!("服务器地址")));
                         ui.add(TextEdit::singleline(&mut self.server).hint_text("https://finance.example.com").desired_width(f32::INFINITY).margin(vec2(10.0, 8.0)));
                         let s = self.server.trim();
-                        if s.starts_with("http://") && !s.starts_with("http://127.0.0.1") && !s.starts_with("http://localhost") {
-                            ui.label(RichText::new(t!("http 连接未加密，同一网络内的人可能看到内容，建议使用 https")).size(12.5).color(pal().amber));
+                        if s.starts_with("http://") && !server_ok(s) {
+                            ui.label(RichText::new(t!("http 连接未加密，不能登录，请改用 https")).size(12.5).color(pal().red));
                         }
                     });
                     ui.add_space(8.0);
@@ -272,13 +275,13 @@ impl App {
                         if ui.button(t!("取消")).clicked() { c.store(true, Ordering::Relaxed); }
                     } else if primary(ui, t!("    使用 Google 账号登录    ")).clicked() {
                         self.server = self.server.trim().trim_end_matches('/').to_string();
-                        if !is_url(&self.server) && !self.server.starts_with("http://localhost") { self.toast(t!("请填写服务器地址，以 https:// 开头"), true); }
+                        if !server_ok(&self.server) { self.toast(t!("请填写服务器地址，以 https:// 开头"), true); }
                         else {
                             let cancel = Arc::new(AtomicBool::new(false));
                             self.login = Some(cancel.clone());
                             let (server, tx, ctx) = (self.server.clone(), self.msg_tx.clone(), ctx.clone());
                             std::thread::spawn(move || {
-                                let _ = tx.send(match net::google_login(&server, &cancel) { Ok(s) => Msg::LoggedIn(s), Err(e) => Msg::Error(format!("{e:#}")) });
+                                let _ = tx.send(match net::google_login(&server, &cancel) { Ok(s) => Msg::LoggedIn(server, s), Err(e) => Msg::Error(format!("{e:#}")) });
                                 ctx.request_repaint();
                             });
                         }
@@ -291,7 +294,7 @@ impl App {
                             self.server = self.server.trim().trim_end_matches('/').to_string();
                             let (server, token, tx, ctx) = (self.server.clone(), self.token.trim().to_string(), self.msg_tx.clone(), ctx.clone());
                             std::thread::spawn(move || {
-                                let _ = tx.send(match net::token_login(&server, &token) { Ok(s) => Msg::LoggedIn(s), Err(e) => Msg::Error(format!("{e:#}")) });
+                                let _ = tx.send(match net::token_login(&server, &token) { Ok(s) => Msg::LoggedIn(server, s), Err(e) => Msg::Error(format!("{e:#}")) });
                                 ctx.request_repaint();
                             });
                         }

@@ -98,7 +98,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 label(ui, t!("付款方式"));
                 for x in PayMethod::ALL { ui.selectable_value(&mut p.pay_method, *x, x.show()); }
-                if p.pay_method == PayMethod::Card { ui.add(field(&mut p.card_no).hint_text(t!("卡号（建议只填后四位）")).desired_width(190.0)); }
+                if p.pay_method == PayMethod::Card && ui.add(field(&mut p.card_no).hint_text(t!("卡号后四位")).desired_width(190.0)).changed() { p.card_no = last4(&p.card_no); }
             });
             ui.horizontal_wrapped(|ui| {
                 label(ui, t!("交易日期"));
@@ -243,16 +243,16 @@ impl App {
                 ui.label(muted(t!("三类各至少一张，齐全后才能进入最终审核。上传时自动压缩并移除照片定位信息。")));
             });
             ui.columns(3, |cols| for (ui, k) in cols.iter_mut().zip(EvidenceKind::ALL) {
-                let mut items: Vec<(String, bool)> = p.evidence.iter().filter(|e| e.kind == *k).map(|e| (e.id.clone(), true)).collect();
-                items.extend(self.pending.iter().filter(|x| x.1 == p.id && x.2 == *k).map(|x| (x.0.clone(), false)));
+                let mut items: Vec<(String, Option<&EvidenceMeta>)> = p.evidence.iter().filter(|e| e.kind == *k).map(|e| (e.id.clone(), Some(e))).collect();
+                items.extend(self.pending.iter().filter(|x| x.1 == p.id && x.2 == *k).map(|x| (x.0.clone(), None)));
                 Frame::new().fill(pal().bg).stroke(Stroke::new(1.0_f32, if items.is_empty() { pal().line } else { pal().mint })).corner_radius(10).inner_margin(10).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.set_min_height(170.0);
                     ui.label(strong(k.show(), 13.5));
                     for (id, uploaded) in &items {
-                        self.thumb(ui, id);
+                        self.thumb(ui, id, *uploaded);
                         ui.horizontal(|ui| {
-                            if !uploaded { ui.label(muted(t!("待上传"))); }
+                            if uploaded.is_none() { ui.label(muted(t!("待上传"))); }
                             if editable && ui.small_button(t!("移除")).clicked() { self.send(Cmd::DeleteEvidence(id.clone())); }
                         });
                     }
@@ -277,12 +277,14 @@ impl App {
         false
     }
 
-    fn thumb(&mut self, ui: &mut Ui, id: &str) {
+    /// 已上传的图片按内容识别，编号相同但换过图的会重新下载。
+    fn thumb(&mut self, ui: &mut Ui, id: &str, uploaded: Option<&EvidenceMeta>) {
+        let id = uploaded.map_or(id, |e| &e.sha256);
         if !self.textures.contains_key(id) && !self.fetching.contains(id) && !self.broken.contains(id) {
             let b = self.store.lock().unwrap().blob(id);
             match b {
                 Some(b) => if let Some(t) = texture(ui.ctx(), id, &b, 480) { self.textures.insert(id.into(), t); } else { self.broken.insert(id.into()); },
-                None => { self.fetching.insert(id.into()); self.send(Cmd::FetchEvidence(id.into())); }
+                None => if let Some(e) = uploaded { self.fetching.insert(id.into()); self.send(Cmd::FetchEvidence(e.clone())); },
             }
         }
         match self.textures.get(id) {
@@ -353,7 +355,7 @@ impl App {
                 let can_return = reviewing || p.status == Status::Approved;
                 let unchanged = self.unchanged_since_opened(ui, p);
                 // 终审要看过全部凭证；有一张没显示出来就不能通过。
-                let shown = p.status != Status::FinalReview || p.evidence.iter().all(|e| self.textures.contains_key(&e.id));
+                let shown = p.status != Status::FinalReview || p.evidence.iter().all(|e| self.textures.contains_key(&e.sha256));
                 if reviewing && !shown { ui.label(RichText::new(t!("凭证图片全部显示后才能通过。")).size(12.5).color(pal().amber)); }
                 if reviewing && ui.add_enabled_ui(unchanged && shown, |ui| primary(ui, if p.status == Status::Submitted { t!("批准采购") } else { t!("审核通过") })).inner.clicked() {
                     self.send(Cmd::Action { id: p.id.clone(), action: Action::Approve, note: self.note.clone(), seen: Some((p.version, p.seen())) });

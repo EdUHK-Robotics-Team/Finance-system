@@ -54,7 +54,7 @@
 | `platform` | `PDD` 拼多多、`TB` 淘宝、`JD` 京东、`TM` 天猫、`LC` 立创商城 / JLCPCB、`OT` 其他（须填 `platform_other`） |
 | `date` | 付款日期 YYYY-MM-DD，汇率按这一天计算 |
 | `currency` | `CNY` `HKD` `USD` `EUR` `GBP` `JPY` |
-| `pay_method` | `wechat_hk` WeChat Pay HK、`alipay_hk` AlipayHK、`weixin` 微信支付、`alipay` 支付宝、`card` 信用卡（须填 `card_no`，建议只填后四位）。香港版和内地版不同，不确定就问 |
+| `pay_method` | `wechat_hk` WeChat Pay HK、`alipay_hk` AlipayHK、`weixin` 微信支付、`alipay` 支付宝、`card` 信用卡（须填 `card_no`，只填后四位，多出的会自动去掉）。香港版和内地版不同，不确定就问 |
 | `specs` | 选型，至少 1 项，如 `["M3", "10mm", "杯头"]`，照抄下单时选的文字 |
 | `unit_price` | 单价，用字符串；赠品填 `"0"` |
 | `url` | 商品链接，推荐填写，可以直接粘贴整段分享口令。商品已下架、找不到链接时可以留空，不要编造 |

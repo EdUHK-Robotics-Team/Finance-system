@@ -300,12 +300,16 @@ impl Payment {
         if n.category.is_some() { self.category = n.category.clone(); }
     }
 
-    /// 可编辑内容是否相同，忽略服务器保存时去掉的首尾空格。
+    /// 卡号只留后四位；不是信用卡付款就清空，避免带着上一笔的卡号。
+    pub fn tidy_card(&mut self) { self.card_no = if self.pay_method == PayMethod::Card { last4(&self.card_no) } else { String::new() }; }
+
+    /// 可编辑内容是否相同，忽略服务器保存时去掉的首尾空格和多余的卡号。
     pub fn same_content(&self, other: &Payment) -> bool {
         let norm = |x: &Payment| {
             let mut p = Payment::new(String::new(), x.kind, x.txn_date);
             p.copy_editable_from(x);
-            for s in [&mut p.platform_other, &mut p.card_no, &mut p.note].into_iter()
+            p.tidy_card();
+            for s in [&mut p.platform_other, &mut p.note].into_iter()
                 .chain(p.products.iter_mut().flat_map(|q| [&mut q.title, &mut q.url].into_iter().chain(q.skus.iter_mut().map(|k| &mut k.url)))) {
                 *s = s.trim().to_string();
             }
@@ -324,7 +328,7 @@ impl Payment {
     }
 
     pub fn pay_label(&self) -> String {
-        if self.pay_method == PayMethod::Card { format!("信用卡 {}", self.card_no) } else { self.pay_method.label().into() }
+        if self.pay_method == PayMethod::Card { format!("信用卡 {}", last4(&self.card_no)) } else { self.pay_method.label().into() }
     }
 
     pub fn title(&self) -> String {
@@ -412,11 +416,8 @@ impl Payment {
         if self.platform == Platform::Other && self.platform_other.trim().is_empty() {
             e.push("请注明“其他”购买平台的名称".into());
         }
-        if self.pay_method == PayMethod::Card {
-            let digits = self.card_no.chars().filter(char::is_ascii_digit).count();
-            if !(4..=19).contains(&digits) || self.card_no.chars().any(|c| !c.is_ascii_digit() && c != ' ' && c != '*') {
-                e.push("信用卡支付需要注明卡号（至少后四位）".into());
-            }
+        if self.pay_method == PayMethod::Card && last4(&self.card_no).len() != 4 {
+            e.push("信用卡支付需要注明卡号后四位".into());
         }
         if self.txn_date > today && (self.kind == Kind::Reimburse || self.purchase_approved) {
             e.push("交易日期不能晚于今天".into());
@@ -515,6 +516,22 @@ impl Payment {
             _ => Err(format!("“{}”状态下不能{}", self.status.label(), action.label())),
         }
     }
+}
+
+/// 登录令牌只能发往加密的地址。http 仅限本机，且必须解析出主机名再比较，
+/// 免得 http://127.0.0.1.evil.com 或 http://localhost@evil.com 混进来。
+pub fn server_ok(s: &str) -> bool {
+    let (local, rest) = match (s.strip_prefix("https://"), s.strip_prefix("http://")) { (Some(r), _) => (false, r), (_, Some(r)) => (true, r), _ => return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || s.contains(|c: char| c.is_whitespace() || c == '@' || c == '\\') { return false; }
+    let name = match host.rsplit_once(':') { Some((h, port)) if port.parse::<u16>().is_ok() => h, _ => host };
+    !local || matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// 卡号只需要后四位来核对，完整卡号不该留在任何地方。
+pub fn last4(card: &str) -> String {
+    let d: Vec<char> = card.chars().filter(char::is_ascii_digit).collect();
+    d[d.len().saturating_sub(4)..].iter().collect()
 }
 
 pub fn is_url(s: &str) -> bool {
@@ -735,6 +752,21 @@ mod tests {
         assert_eq!((s.paid, s.pending, s.pending_count, s.unpriced), (d("100"), d("70"), 3, 1));
         assert_eq!(s.stages.iter().map(|x| x.1).sum::<usize>(), 3);
         assert_eq!(budget_summary(None, &ps).paid, d("1099"));
+    }
+    #[test]
+    fn tokens_only_go_to_safe_servers() {
+        for ok in ["https://finance.example.com", "https://a.b:8443/x", "http://127.0.0.1:8080", "http://localhost:8080/", "http://[::1]:80", "http://localhost"] { assert!(server_ok(ok), "{ok}"); }
+        for no in ["http://finance.example.com", "http://192.168.1.5:8080", "http://127.0.0.1.evil.com", "http://localhost@evil.com", "http://localhost:x@evil.com", "http://localhost\\@evil.com", "http://localhost.evil.com:80", "https://", "ftp://a.com", "finance.example.com", ""] { assert!(!server_ok(no), "{no}"); }
+    }
+    #[test]
+    fn only_the_last_four_card_digits_are_kept() {
+        assert_eq!([last4("0000 1111 2222 3456"), last4("**** 3456"), last4("12"), last4("")], ["3456", "3456", "12", ""]);
+        let mut full = Payment::new("a".into(), Kind::Reimburse, "2026-12-01".parse().unwrap());
+        (full.pay_method, full.card_no) = (PayMethod::Card, "0000111122223456".into());
+        assert_eq!(full.pay_label(), "信用卡 3456", "旧记录导出时也要遮住");
+        let mut kept = full.clone();
+        kept.tidy_card();
+        assert!(full.same_content(&kept), "服务器去掉多余卡号不算冲突");
     }
     #[test]
     fn spending_is_grouped_by_category() {

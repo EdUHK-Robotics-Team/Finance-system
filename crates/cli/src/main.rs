@@ -69,6 +69,7 @@ fn parse(text: &str) -> Result<(Payment, Vec<String>, EvidenceIn)> {
     p.currency = i.currency;
     p.pay_method = i.pay_method;
     p.card_no = i.card_no;
+    p.tidy_card();
     p.delivery_fee = i.delivery_fee;
     p.adjustment = i.adjustment;
     p.note = i.note;
@@ -108,6 +109,11 @@ struct Api { base: String, token: String }
 impl Api {
     /// 沿用桌面客户端的登录；FINANCE_SERVER + FINANCE_TOKEN 可用于没有界面的环境。
     fn open() -> Result<Self> {
+        let api = Self::saved_login()?;
+        if !server_ok(&api.base) { bail!("服务器地址没有加密，已停止连接。请改用 https:// 地址（本机测试可用 http://127.0.0.1）"); }
+        Ok(api)
+    }
+    fn saved_login() -> Result<Self> {
         if let (Ok(base), Ok(token)) = (std::env::var("FINANCE_SERVER"), std::env::var("FINANCE_TOKEN")) { return Ok(Api { base: base.trim_end_matches('/').into(), token }); }
         // 目录需与 crates/client/src/main.rs 一致。
         let dir: std::path::PathBuf = std::env::var_os("FINANCE_DATA_DIR").map(Into::into).unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(|| ".".into()).join("EdUHK-Robotics-Finance"));
