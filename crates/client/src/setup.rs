@@ -173,6 +173,7 @@ impl eframe::App for Root {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(windows, target_os = "macos"))]
     use super::*;
 
     #[test]
