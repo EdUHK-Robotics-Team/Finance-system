@@ -464,6 +464,40 @@ fn disabled_logins_stay_dead_and_cards_are_trimmed() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// 简体、繁体、混写的标题，经服务器保存、同步和导出后都必须逐字不变。
+#[test]
+fn titles_keep_their_original_script() {
+    const TITLES: [&str; 3] = ["304不锈钢内六角螺丝钉【包邮】 服务器机柜用", "304不鏽鋼內六角螺絲釘【包郵】 伺服器機櫃用", "台灣製 贴片电阻 滙豐/汇丰 裏里 后後"];
+    let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
+    let up = Arc::new(Mutex::new(true));
+    let fx = fake_hsbc(up.clone());
+    run(&dir, &["add-user", "ste@s.eduhk.hk", "Stephen Zhang"]);
+    let ste = run(&dir, &["client-token", "ste@s.eduhk.hk"]);
+    let s = start(dir.clone(), up, fx);
+    let mut d = draft(Kind::Reimburse);
+    let one = d.products[0].clone();
+    d.products = TITLES.iter().map(|t| Product { title: (*t).into(), ..one.clone() }).collect();
+    let (c, v) = req(&s, &ste, "PUT", &format!("/api/payments/{}", d.id), Some(json!(d)));
+    assert_eq!(c, 200, "{v}");
+    let (c, v) = act(&s, &ste, &pay(v), Action::Submit, "");
+    assert_eq!(c, 200, "{v}");
+    let r: SyncResponse = serde_json::from_value(req(&s, &ste, "GET", "/api/sync?since=0", None).1).unwrap();
+    let p = r.payments.iter().find(|p| p.id == d.id).unwrap();
+    assert_eq!(p.products.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), TITLES);
+    for (name, file) in [("Excel", excel::export(std::slice::from_ref(p), &r.categories).unwrap()), ("FO", fo_docx::export(std::slice::from_ref(p)).unwrap())] {
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(file)).unwrap();
+        let mut all = String::new();
+        for i in 0..z.len() {
+            let mut b = vec![];
+            std::io::Read::read_to_end(&mut z.by_index(i).unwrap(), &mut b).unwrap();
+            all += &String::from_utf8_lossy(&b);
+        }
+        for t in TITLES { assert!(all.contains(t), "{name} 里的标题变了：{t}"); }
+    }
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// 升级前留下的备份，升级后仍要能恢复。
 #[test]
 fn restores_backup_from_older_version() {

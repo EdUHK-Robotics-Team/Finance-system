@@ -1,4 +1,4 @@
-use crate::{lang::{self, t, tr, tr_record, Show}, settings::Prefs, net::{self, Cmd, Msg, Worker}, store::Store, theme::*};
+use crate::{lang::{self, t, tr, tr_record, Show}, settings::Prefs, net::{self, Cmd, Msg, Worker}, store::Store, theme::*, tour::{spot_rect, Tour}};
 use chrono::NaiveDate;
 use eframe::egui::{self, *};
 use finance_core::*;
@@ -68,8 +68,8 @@ pub struct App {
     pub ai_help: bool,
     pub prefs: Prefs,
     pub new_open: bool,
-    /// 新手引导当前的步骤。
-    pub tour: Option<usize>,
+    /// 正在进行的新手引导。
+    pub tour: Option<Tour>,
     pub logo: Option<TextureHandle>,
     emblem: Option<TextureHandle>,
 }
@@ -132,6 +132,8 @@ impl App {
             Err(e) => { let m = t!("本地缓存读取失败：{e}"); drop(s); return self.toast(m, true); }
         }
         self.pending = s.pending().unwrap_or_default().into_iter().map(|p| (p.id, p.payment, p.kind)).collect();
+        // 引导里的示例不在缓存中，不能当成“已被删除”而关掉。
+        if self.tour.is_some() { return; }
         // 打开中的编辑内容以用户输入为准，只刷新服务器字段。
         if let Some(e) = &mut self.edit {
             match self.list.iter().find(|x| x.0.id == e.id) {
@@ -147,6 +149,8 @@ impl App {
     }
 
     pub fn save_edit(&mut self) {
+        // 引导里的示例绝不能写进缓存，否则会被上传。
+        if self.tour.is_some() { return; }
         let Some(e) = &self.edit else { return };
         let r = self.store.lock().unwrap().save_local(e);
         match r { Ok(()) => { self.reload(); self.soon(); } Err(e) => self.toast(t!("保存失败：{e}"), true) }
@@ -231,6 +235,7 @@ impl App {
                 Msg::Error(s) => { self.login = None; self.toast(s, true); }
                 Msg::SessionEnded(refused) => {
                     self.me = None;
+                    self.tour = None;
                     self.edit = None;
                     self.page = Page::Mine;
                     self.list.clear();
@@ -316,43 +321,59 @@ impl App {
                 });
             });
             ui.add_space(18.0);
-            if ui.add_sized([182.0, 38.0], egui::Button::new(strong(t!("＋ 新建"), 14.0).color(Color32::WHITE)).fill(pal().mint_fill).stroke(Stroke::NONE)).clicked() { self.new_open = true; }
+            let new = ui.add_sized([182.0, 38.0], egui::Button::new(strong(with(icon::PLUS, t!("新建")), 14.0).color(Color32::WHITE)).fill(pal().mint_fill).stroke(Stroke::NONE));
+            spot_rect(ui, "new", new.rect);
+            if new.clicked() { self.new_open = true; }
             ui.add_space(14.0);
             let todo = self.list.iter().filter(|(p, _)| matches!(p.status, Status::Submitted | Status::FinalReview)).count();
             let (finance, admin) = (self.is_finance(), self.me.as_ref().is_some_and(|m| m.is_admin));
-            let mut nav = vec![(Page::Mine, t!("我的申请").to_string())];
+            let mut nav = vec![(Page::Mine, icon::FILES, t!("我的申请"), 0)];
             if finance {
-                nav.extend([(Page::Review, if todo > 0 { t!("审核   {todo}") } else { t!("审核").into() }), (Page::Budget, t!("预算看板").into()), (Page::Export, t!("导出报账").into())]);
+                nav.extend([(Page::Review, icon::LIST_CHECKS, t!("审核"), todo), (Page::Budget, icon::CHART_PIE_SLICE, t!("预算看板"), 0), (Page::Export, icon::EXPORT, t!("导出报账"), 0)]);
             }
             let current = if let Page::Detail(_) = self.page { self.back.clone() } else { self.page.clone() };
-            for (p, label) in nav { self.nav(ui, p, &label, &current); }
+            for (p, icon, label, n) in nav { self.nav(ui, p, icon, label, n, &current); }
             ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                 let dim = Color32::from_white_alpha(150);
                 let unsent = self.list.iter().filter(|x| x.1).count() + self.pending.len();
                 let warn = Color32::from_rgb(255, 196, 110);
-                let (text, c) = match (&self.offline, unsent) {
-                    (Some(_), n) => (if n > 0 { t!("离线，{n} 项待上传") } else { t!("离线，显示本地缓存").into() }, warn),
-                    (None, n) if n > 0 => (t!("{n} 项待上传"), warn),
-                    _ => (self.last_sync.map(|t| t!("已同步 {}", t.format("%H:%M"))).unwrap_or(t!("正在连接…").into()), Color32::from_rgb(120, 220, 175)),
+                let (mark, text, c) = match (&self.offline, unsent) {
+                    (Some(_), n) => (icon::CLOUD_SLASH, if n > 0 { t!("离线，{n} 项待上传") } else { t!("离线，显示本地缓存").into() }, warn),
+                    (None, n) if n > 0 => (icon::CLOUD_ARROW_UP, t!("{n} 项待上传"), warn),
+                    _ => (if self.last_sync.is_some() { icon::CLOUD_CHECK } else { icon::ARROWS_CLOCKWISE }, self.last_sync.map(|t| t!("已同步 {}", t.format("%H:%M"))).unwrap_or(t!("正在连接…").into()), Color32::from_rgb(120, 220, 175)),
                 };
-                if ui.add(Label::new(RichText::new(text).size(12.0).color(c)).selectable(false).sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t!("点击立即同步")).clicked() { self.next_sync = Instant::now(); }
+                let sync = ui.add(Label::new(RichText::new(with(mark, text)).size(12.0).color(c)).selectable(false).sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t!("点击立即同步"));
+                spot_rect(ui, "sync", sync.rect);
+                if sync.clicked() { self.next_sync = Instant::now(); }
                 if let Some(m) = &self.me {
                     ui.label(RichText::new(&m.email).size(11.5).color(dim));
                     ui.label(strong(format!("{}  {}", m.name, m.abbr), 14.0).color(Color32::WHITE));
                 }
                 ui.add_space(8.0);
-                self.nav(ui, Page::Settings, t!("软件设定"), &current);
-                if finance || admin { self.nav(ui, Page::Team, t!("团队设定"), &current); }
+                self.nav(ui, Page::Settings, icon::GEAR_SIX, t!("软件设定"), 0, &current);
+                if finance || admin { self.nav(ui, Page::Team, icon::USERS_THREE, t!("团队设定"), 0, &current); }
             });
         });
     }
 
-    fn nav(&mut self, ui: &mut Ui, p: Page, label: &str, current: &Page) {
+    /// n 大于 0 时在右侧显示待处理数量。
+    #[allow(clippy::too_many_arguments)]
+    fn nav(&mut self, ui: &mut Ui, p: Page, icon: &str, label: &str, n: usize, current: &Page) {
         let on = p == *current;
         let (r, hit) = ui.allocate_exact_size(vec2(182.0, 36.0), Sense::click());
+        spot_rect(ui, match p { Page::Mine => "mine", Page::Review => "review", Page::Export => "export", Page::Team => "team", _ => "" }, r);
         if on || hit.hovered() { ui.painter().rect_filled(r, 8, if on { pal().side_on } else { Color32::from_white_alpha(10) }); }
-        ui.painter().text(pos2(r.left() + 18.0, r.center().y), Align2::LEFT_CENTER, label, FontId::proportional(14.0), if on { Color32::WHITE } else { Color32::from_white_alpha(185) });
-        hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+        let color = if on { Color32::WHITE } else { Color32::from_white_alpha(185) };
+        ui.painter().text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, icon, FontId::proportional(18.0), color);
+        ui.painter().text(pos2(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, label, FontId::proportional(14.0), color);
+        if n > 0 {
+            let text = ui.painter().layout_no_wrap(n.to_string(), FontId::new(12.0, bold()), Color32::WHITE);
+            let pill = Rect::from_center_size(pos2(r.right() - 22.0, r.center().y), vec2((text.size().x + 12.0).max(20.0), 20.0));
+            ui.painter().rect_filled(pill, 10, pal().mint_fill);
+            ui.painter().galley(pill.center() - text.size() * 0.5, text, Color32::WHITE);
+        }
+        let spoken = if n > 0 { format!("{label} {n}") } else { label.to_string() };
+        hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &spoken));
         if hit.on_hover_cursor(CursorIcon::PointingHand).clicked() { self.page = p; self.edit = None; self.filter = None; }
     }
 
@@ -361,7 +382,7 @@ impl App {
         let r = Frame::new().fill(pal().card).stroke(Stroke::new(1.0_f32, pal().line)).corner_radius(12).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(vec2((ui.available_width() - 330.0).max(200.0), 44.0), Layout::top_down(Align::Min), |ui| {
+                ui.allocate_ui_with_layout(vec2((ui.available_width() - if p.rate_source == RateSource::Fallback { 350.0 } else { 260.0 }).max(200.0), 44.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.add(Label::new(strong(lang::title(p), 15.0)).truncate().selectable(false));
@@ -373,8 +394,7 @@ impl App {
                     ui.add(Label::new(muted(sub)).truncate().selectable(false));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (fg, bg) = status_colors(p.status);
-                    chip(ui, &p.status.show(), fg, bg);
+                    status_chip(ui, p.status, &p.status.show());
                     if p.rate_source == RateSource::Fallback { chip(ui, "Fallback", pal().amber, pal().amber_soft).on_hover_text(tr_record(&p.rate_note)); }
                     ui.with_layout(Layout::top_down(Align::Max), |ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
@@ -395,7 +415,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(strong(if review { t!("审核") } else { t!("我的申请") }, 24.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(TextEdit::singleline(&mut self.search).hint_text(t!("搜索编号、商品、姓名")).desired_width(220.0).margin(vec2(10.0, 7.0)));
+                ui.add(TextEdit::singleline(&mut self.search).hint_text(with(icon::MAGNIFYING_GLASS, t!("搜索编号、商品、姓名"))).desired_width(220.0).margin(vec2(10.0, 7.0)));
             });
         });
         let mine = self.my_id();
@@ -415,6 +435,7 @@ impl App {
         if shown.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(90.0);
+                ui.label(RichText::new(if review { icon::CHECKS } else { icon::RECEIPT }).size(52.0).color(pal().muted));
                 ui.label(strong(if review { t!("没有需要处理的申请") } else { t!("这里还没有申请") }, 17.0));
                 if !review { ui.label(muted(t!("点左上角的“新建”开始。"))); }
             });
@@ -446,10 +467,10 @@ impl App {
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_enabled_ui(!ids.is_empty() && self.busy == 0, |ui| {
-                        if primary(ui, t!("导出 Excel + FO 表")).clicked() {
+                        if primary(ui, &with(icon::FILE_XLS, t!("导出 Excel + FO 表"))).clicked() {
                             if let Some(dir) = rfd::FileDialog::new().set_title(t!("选择导出位置")).pick_folder() { self.send(Cmd::Export { ids: ids.clone(), dir, evidence: self.export_evidence }); }
                         }
-                        if self.export_status == Status::Approved && ui.button(t!("标记为已报销…")).clicked() { let list: Vec<Payment> = chosen.iter().map(|p| (*p).clone()).collect(); self.ask_paid(&list); }
+                        if self.export_status == Status::Approved && ui.button(with(icon::HAND_COINS, t!("标记为已报销…"))).clicked() { let list: Vec<Payment> = chosen.iter().map(|p| (*p).clone()).collect(); self.ask_paid(&list); }
                     });
                     ui.checkbox(&mut self.export_evidence, t!("附上凭证 PDF"));
                 });
@@ -478,7 +499,7 @@ impl App {
         let b = self.budget.clone();
         ui.horizontal(|ui| {
             ui.label(strong(t!("预算看板"), 24.0));
-            if b.is_none() { ui.with_layout(Layout::right_to_left(Align::Center), |ui| if primary(ui, t!("去设置总预算")).clicked() { self.page = Page::Team; }); }
+            if b.is_none() { ui.with_layout(Layout::right_to_left(Align::Center), |ui| if primary(ui, &with(icon::GEAR_SIX, t!("去设置总预算"))).clicked() { self.page = Page::Team; }); }
         });
         // 整页一起滚动：窗口小时，列表不会被上面的卡片挤没。
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.budget_body(ui, b));
@@ -490,12 +511,12 @@ impl App {
         let hk = |d: Decimal| if d < Decimal::ZERO { format!("-HK$ {}", money(-d)) } else { format!("HK$ {}", money(d)) };
         let free = b.as_ref().map(|b| b.total - s.paid - s.pending);
         ui.columns(3, |c| {
-            let tile = |ui: &mut Ui, name: &str, value: RichText, sub: String| card(ui, |ui| { ui.label(muted(name)); ui.label(value); ui.label(muted(sub)); });
-            tile(&mut c[0], t!("总预算"), strong(b.as_ref().map_or(t!("未设置").into(), |b| hk(b.total)), 24.0), since.map_or(t!("在“团队设定”里填写").into(), |d| t!("{d} 起")));
+            let tile = |ui: &mut Ui, icon: &str, name: &str, value: RichText, sub: String| card(ui, |ui| { ui.label(muted(with(icon, name))); ui.label(value); ui.label(muted(sub)); });
+            tile(&mut c[0], icon::WALLET, t!("总预算"), strong(b.as_ref().map_or(t!("未设置").into(), |b| hk(b.total)), 24.0), since.map_or(t!("在“团队设定”里填写").into(), |d| t!("{d} 起")));
             let over = free.is_some_and(|f| f < Decimal::ZERO);
             let v = strong(free.map_or("—".into(), hk), 24.0);
-            tile(&mut c[1], t!("可用预算"), if over { v.color(pal().red) } else { v }, if over { t!("已超出预算").into() } else { t!("总预算 − 已报销 − 在途").into() });
-            tile(&mut c[2], t!("在途账单"), strong(hk(s.pending), 24.0), t!("{} 笔，已提交但还没报销", s.pending_count));
+            tile(&mut c[1], icon::PIGGY_BANK, t!("可用预算"), if over { v.color(pal().red) } else { v }, if over { t!("已超出预算").into() } else { t!("总预算 − 已报销 − 在途").into() });
+            tile(&mut c[2], icon::HOURGLASS_MEDIUM, t!("在途账单"), strong(hk(s.pending), 24.0), t!("{} 笔，已提交但还没报销", s.pending_count));
         });
         if s.unpriced > 0 { notice(ui, &t!("有 {} 笔没有汇率，金额未计入。", s.unpriced), pal().amber, pal().amber_soft); }
         if let Some(b) = &b {
@@ -532,11 +553,10 @@ impl App {
             });
         }
         self.category_card(ui, &s);
-        ui.label(strong(t!("在途账单"), 16.0));
+        heading(ui, icon::HOURGLASS_MEDIUM, t!("在途账单"));
         ui.horizontal_wrapped(|ui| {
             for (st, n, v) in s.stages.iter().filter(|x| x.1 > 0) {
-                let (fg, bg) = status_colors(*st);
-                chip(ui, &t!("{}  {n} 笔  {}", st.show(), hk(*v)), fg, bg);
+                status_chip(ui, *st, &t!("{}  {n} 笔  {}", st.show(), hk(*v)));
             }
         });
         let open: Vec<_> = self.list.iter().filter(|(p, _)| s.stages.iter().any(|x| x.0 == p.status) && since.is_none_or(|d| p.txn_date >= d)).cloned().collect();
@@ -555,7 +575,7 @@ impl App {
         let ratio = |v: Decimal| if whole > Decimal::ZERO { (v / whole).to_string().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1.0) } else { 0.0 };
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(strong(t!("各领域花销占比"), 16.0));
+                heading(ui, icon::CHART_BAR_HORIZONTAL, t!("各领域花销占比"));
                 ui.label(muted(t!("已报销 + 在途")));
             });
             let names = 170.0;
@@ -590,14 +610,14 @@ impl App {
     pub fn rates_cards(&mut self, ui: &mut Ui) {
         let cny = self.fx.get(&(today(), Currency::Cny)).cloned();
         card(ui, |ui| {
-            ui.label(muted(t!("今日人民币汇率")));
+            heading(ui, icon::CURRENCY_CNY, t!("今日人民币汇率"));
             match cny {
                 Some(r) => { ui.label(strong(format!("1 RMB = {} HKD", r.rate.unwrap_or_default().normalize()), 22.0)); ui.label(muted(tr_record(&r.note))); }
                 None => { ui.label(t!("尚未取得")); }
             }
         });
         card(ui, |ui| {
-            ui.label(strong(t!("补录某一天的汇率"), 16.0));
+            heading(ui, icon::CALENDAR_PLUS, t!("补录某一天的汇率"));
             ui.label(muted(t!("系统每天自动保存汇丰牌价。对启用前或抓取失败的日期，可按汇丰记录补录；当天仍在使用 Fallback 且未通过的申请会自动更新。")));
             ui.horizontal(|ui| {
                 ui.add(egui_extras::DatePickerButton::new(&mut self.rate_date).id_salt("rate").format("%Y-%m-%d").show_icon(false).highlight_weekends(false));
@@ -628,7 +648,7 @@ impl App {
                 let (fg, bg) = if *err { (pal().red, pal().red_soft) } else { (pal().good, pal().mint_soft) };
                 let r = Frame::new().fill(bg).stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.35))).corner_radius(10).inner_margin(Margin::symmetric(16, 11)).show(ui, |ui| {
                     ui.set_max_width(420.0);
-                    ui.label(RichText::new(text).color(fg));
+                    ui.label(RichText::new(with(if *err { icon::WARNING_CIRCLE } else { icon::CHECK_CIRCLE }, text)).color(fg));
                 });
                 if r.response.interact(Sense::click()).clicked() { close = Some(i); }
             }
@@ -647,7 +667,7 @@ impl App {
                         notice(ui, p, pal().ink, pal().bg);
                         ui.label(muted(t!("AI 以你的身份填写草稿。提交前请逐字核对商品标题和金额；AI 无法审核。")));
                         ui.horizontal(|ui| {
-                            if primary(ui, t!("复制")).clicked() { ctx.copy_text(p.clone()); self.toasts.push((t!("已复制，发给你的 AI 即可").into(), false, Instant::now())); self.ai_help = false; }
+                            if primary(ui, &with(icon::COPY, t!("复制"))).clicked() { ctx.copy_text(p.clone()); self.toasts.push((t!("已复制，发给你的 AI 即可").into(), false, Instant::now())); self.ai_help = false; }
                             if ui.button(t!("关闭")).clicked() { self.ai_help = false; }
                         });
                     }
@@ -688,7 +708,7 @@ impl App {
                 notice(ui, t!("标记后不能撤销。"), pal().amber, pal().amber_soft);
                 ui.checkbox(&mut self.paid_checked, t!("我已核对，以上款项确实已经报销"));
                 ui.horizontal(|ui| {
-                    ui.add_enabled_ui(self.paid_checked, |ui| ok = primary(ui, t!("确认已报销")).clicked());
+                    ui.add_enabled_ui(self.paid_checked, |ui| ok = primary(ui, &with(icon::HAND_COINS, t!("确认已报销"))).clicked());
                     cancel |= ui.button(t!("取消")).clicked();
                 });
             });
@@ -724,7 +744,7 @@ impl App {
                 ui.label(t!("本机缓存会被清除，服务器上的数据不受影响。"));
                 if unsent > 0 { notice(ui, &t!("还有 {unsent} 项没有上传，退出后会永久丢失。"), pal().red, pal().red_soft); }
                 ui.horizontal(|ui| {
-                    if danger(ui, t!("退出登录")).clicked() { self.confirm_logout = false; self.send(Cmd::Logout); }
+                    if danger(ui, &with(icon::SIGN_OUT, t!("退出登录"))).clicked() { self.confirm_logout = false; self.send(Cmd::Logout); }
                     if ui.button(t!("取消")).clicked() { self.confirm_logout = false; }
                 });
             });
@@ -759,6 +779,7 @@ impl eframe::App for App {
             self.login_screen(ctx);
             return self.overlays(ctx);
         }
+        self.tour_scene(ctx);
         self.sidebar(ctx);
         if let Some(v) = self.outdated.clone() {
             TopBottomPanel::top("outdated").show_separator_line(false).frame(Frame::new().fill(pal().red_soft).inner_margin(Margin::symmetric(26, 10))).show(ctx, |ui| {
@@ -767,7 +788,7 @@ impl eframe::App for App {
         }
         if let Some(a) = self.fx_alert.clone() {
             TopBottomPanel::top("fx").show_separator_line(false).frame(Frame::new().fill(pal().amber_soft).inner_margin(Margin::symmetric(26, 10))).show(ctx, |ui| {
-                ui.label(RichText::new(t!("注意：{}", tr(&a))).font(FontId::new(13.5, bold())).color(pal().amber));
+                ui.label(RichText::new(with(icon::WARNING, t!("注意：{}", tr(&a)))).font(FontId::new(13.5, bold())).color(pal().amber));
             });
         }
         CentralPanel::default().frame(Frame::new().fill(pal().bg).inner_margin(26)).show(ctx, |ui| match self.page.clone() {
