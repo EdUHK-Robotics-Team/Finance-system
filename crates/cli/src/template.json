@@ -15,7 +15,7 @@
       "title_verbatim": true,
       "url": "https://item.taobao.com/item.htm?id=123456",
       "skus": [
-        { "specs": ["M3", "10mm", "杯头"], "qty": 50, "unit_price": "0.25" }
+        { "specs": ["M3", "10mm", "杯头"], "qty": 50, "paid": "12.50" }
       ]
     }
   ],

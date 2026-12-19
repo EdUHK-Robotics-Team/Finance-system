@@ -17,7 +17,7 @@ enum SpecIn { Text(String), Pair(Spec) }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SkuIn { specs: Vec<SpecIn>, qty: u32, unit_price: Option<Decimal>, #[serde(default)] url: String }
+struct SkuIn { specs: Vec<SpecIn>, qty: u32, paid: Option<Decimal>, #[serde(default)] url: String }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,6 +63,7 @@ fn parse(text: &str) -> Result<(Payment, Vec<String>, EvidenceIn)> {
         let at = format!("商品 {}", n + 1);
         if !x.title_verbatim { bad.push(format!("{at}：请先确认标题是原文，再写 \"title_verbatim\": true。{TITLE_RULE}")); }
         if x.title.contains(['\n', '\r', '\t']) { bad.push(format!("{at}：title 含有换行或制表符，请按商品页写成一行")); }
+        if x.skus.iter().filter_map(|s| s.paid).any(|a| a != round2(a)) { bad.push(format!("{at}：paid 是这个型号实际付的总金额，只到分，不要填单价")); }
         if x.title != x.title.trim() { bad.push(format!("{at}：title 首尾有多余空格")); }
     }
     p.platform = i.platform;
@@ -82,12 +83,14 @@ fn parse(text: &str) -> Result<(Payment, Vec<String>, EvidenceIn)> {
         skus: x.skus.into_iter().map(|s| {
             let mut specs: Vec<Spec> = s.specs.into_iter().map(|v| match v { SpecIn::Text(value) => Spec { name: String::new(), value }, SpecIn::Pair(s) => s }).collect();
             while specs.len() < 3 { specs.push(Spec::default()); }
-            Sku { specs, qty: s.qty, unit_price: s.unit_price, url: link(s.url) }
+            let mut sku = Sku { specs, qty: s.qty, unit_price: None, url: link(s.url) };
+            sku.set_paid(s.paid);
+            sku
         }).collect(),
     }).collect();
     bad.extend(p.problems(today()));
     if p.total() != round2(i.expected_total) {
-        bad.push(format!("各项合计 {} 与 expected_total {} 相差 {}。请核对数量、单价、运费和优惠，不要凑数", money(p.total()), money(i.expected_total), money(p.total() - i.expected_total)));
+        bad.push(format!("各项合计 {} 与 expected_total {} 相差 {}。请核对各型号的实付金额、运费和优惠，不要凑数", money(p.total()), money(i.expected_total), money(p.total() - i.expected_total)));
     }
     Ok((p, bad, i.evidence))
 }
@@ -97,7 +100,7 @@ fn view(p: &Payment) -> Value {
         "id": p.id, "code": p.code(), "seq": p.seq, "status": p.status.code(), "status_label": p.status.label(), "kind": p.kind,
         "platform": p.platform_label(), "date": p.txn_date, "currency": p.currency, "pay_method": p.pay_label(),
         "products": p.products.iter().map(|x| json!({"title": x.title, "title_chars": x.title.chars().count(), "url": x.url,
-            "skus": x.skus.iter().map(|s| json!({"spec": s.spec_text(), "qty": s.qty, "unit_price": s.unit_price, "amount": money(s.amount())})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+            "skus": x.skus.iter().map(|s| json!({"spec": s.spec_text(), "qty": s.qty, "paid": s.paid()})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "delivery_fee": money(p.delivery_fee), "adjustment": money(p.adjustment), "total": round2(p.total()).to_string(),
         "rate": p.rate, "rate_note": p.rate_note, "total_hkd": p.total_hkd(p.rate).map(|d| d.to_string()),
         "fallback_rate": p.rate_source == RateSource::Fallback, "note": p.note, "category": p.category,
@@ -158,7 +161,7 @@ impl Api {
     }
     fn save(&self, p: &Payment) -> Result<Payment> { Self::done(self.req("PUT", &format!("/api/payments/{}", p.id)).send_json(p)) }
     fn act(&self, p: &Payment, action: Action) -> Result<Payment> {
-        Self::done(self.req("POST", &format!("/api/payments/{}/action", p.id)).send_json(ActionRequest { action, note: String::new(), version: p.version, seen: None }))
+        Self::done(self.req("POST", &format!("/api/payments/{}/action", p.id)).send_json(ActionRequest { action, note: String::new(), version: p.version, seen: None, rate: None }))
     }
     fn upload(&self, id: &str, kind: EvidenceKind, jpg: &[u8]) -> Result<Payment> {
         Self::done(self.req("PUT", &format!("/api/payments/{id}/evidence/{}/{}", kind.code(), uuid::Uuid::new_v4())).send_bytes(jpg))
@@ -249,9 +252,9 @@ fn run(args: &[&str]) -> Result<Value> {
             let name = Path::new(f).file_name().unwrap_or_default().to_string_lossy();
             let b = bom::parse(&name, &std::fs::read(f).with_context(|| format!("无法读取 {f}"))?)?;
             let p = bom::to_product(&name, &b, n);
-            let skus: Vec<_> = p.skus.iter().map(|s| json!({"specs": s.specs.iter().filter(|x| !x.value.is_empty()).collect::<Vec<_>>(), "qty": s.qty, "unit_price": s.unit_price, "url": s.url})).collect();
+            let skus: Vec<_> = p.skus.iter().map(|s| json!({"specs": s.specs.iter().filter(|x| !x.value.is_empty()).collect::<Vec<_>>(), "qty": s.qty, "paid": s.paid(), "url": s.url})).collect();
             Ok(json!({"products": [{"title": p.title, "title_verbatim": true, "url": p.url, "skus": skus}], "warnings": b.warnings.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
-                "missing_prices": b.rows.iter().filter(|r| r.unit_price.is_none()).count(), "next": "unit_price 为 null 的要按订单补上，不能估算"}))
+                "missing_prices": b.rows.iter().filter(|r| r.unit_price.is_none()).count(), "next": "paid 是按表中单价算出的，要与订单的实付核对；为 null 的按订单补上，不能估算"}))
         }
         ["rate", d, c] => {
             let d: NaiveDate = d.parse().context("日期格式为 YYYY-MM-DD")?;

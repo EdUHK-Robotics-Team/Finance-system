@@ -1,4 +1,4 @@
-//! 汇丰港币汇率：定时抓取、按日存档、补录与 Fallback。
+//! 汇丰港币汇率：定时抓取、历史查询、按日存档、补录与 Fallback。
 use crate::db::{self, now_str, today};
 use crate::App;
 use anyhow::{Context, Result};
@@ -68,21 +68,79 @@ fn lookup(c: &Connection, date: NaiveDate, ccy: Currency) -> Result<Option<RateI
     row.map(|(r, s, note)| Ok(RateInfo { date, currency: ccy, rate: Some(r.parse()?), source: s.parse().map_err(anyhow::Error::msg)?, note })).transpose()
 }
 
+pub type Cache = std::sync::Mutex<std::collections::HashMap<Currency, (Instant, Option<History>)>>;
+
+/// 汇丰的历史牌价：当天没有时是之前最近一天的。`fresh` 是可以接受多久以前查到的结果。
+fn quote(app: &App, date: NaiveDate, ccy: Currency, fresh: Duration) -> Option<RateInfo> {
+    // 历史接口只有卖出价，选了其他牌价时不能混用。
+    if ccy == Currency::Hkd || app.cfg.rate_field != "ttSelRt" { return None; }
+    let cache = || app.history.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, h)) = cache().get(&ccy) {
+        // 刚失败过就不再让每个人都等一次超时。
+        if t.elapsed() < if h.is_some() { fresh } else { Duration::from_secs(60) } { return h.as_ref()?.at(date, ccy); }
+    }
+    let got = ureq::get(&format!("{}{}", app.cfg.history_url, ccy.code())).timeout(Duration::from_secs(15)).call().map_err(anyhow::Error::from)
+        .and_then(|r| Ok(r.into_json::<History>()?));
+    if let Err(e) = &got { eprintln!("汇丰历史汇率查询失败（{}）: {e:#}", ccy.code()); }
+    let got = got.ok();
+    let r = got.as_ref().and_then(|h| h.at(date, ccy));
+    cache().insert(ccy, (Instant::now(), got));
+    r
+}
+
 pub fn resolve(app: &App, date: NaiveDate, ccy: Currency) -> Result<RateInfo> {
     if ccy == Currency::Hkd {
         return Ok(RateInfo { date, currency: ccy, rate: Some(Decimal::ONE), source: RateSource::Hkd, note: "港币无需折算".into() });
     }
-    if let Some(r) = lookup(&app.db(), date, ccy)? { return Ok(r); }
-    let cooling = app.last_fetch.lock().unwrap().as_ref().is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(60));
-    if date == today() && !cooling && refresh(app).is_ok() {
-        if let Some(r) = lookup(&app.db(), date, ccy)? { return Ok(r); }
-    }
-    Ok(if ccy == Currency::Cny {
-        RateInfo { date, currency: ccy, rate: Some(FALLBACK_CNY.parse()?), source: RateSource::Fallback, note: format!("未取得 {date} 的汇丰汇率，使用 Fallback {FALLBACK_CNY}") }
+    let stored = lookup(&app.db(), date, ccy)?;
+    if date >= today() {
+        if let Some(r) = stored { return Ok(r); }
+        let cooling = app.last_fetch.lock().unwrap().as_ref().is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(60));
+        if date == today() && !cooling && refresh(app).is_ok() {
+            if let Some(r) = lookup(&app.db(), date, ccy)? { return Ok(r); }
+        }
+    } else if stored.as_ref().is_none_or(|r| r.source != RateSource::Manual) {
+        // 过去的日期以汇丰历史牌价为准：自己的存档是当天盘中的价，与收市后公布的可能差一点。
+        match quote(app, date, ccy, Duration::from_secs(1800)) {
+            Some(q) if q.date == date => {
+                let rate = q.rate.context("没有汇率")?;
+                if stored.as_ref().is_none_or(|r| r.rate != q.rate) {
+                    let mut c = app.db();
+                    let tx = c.transaction()?;
+                    store(&tx, date, ccy, rate, q.source, &q.note)?;
+                    tx.commit()?;
+                }
+                return Ok(lookup(&app.db(), date, ccy)?.unwrap_or(q));
+            }
+            q => {
+                if let Some(r) = stored { return Ok(r); }
+                if let Some(q) = q { return Ok(missing(date, ccy, &format!("汇丰在 {date} 没有牌价（最近 {} 为 {}）", q.date, q.rate.unwrap_or_default()))); }
+            }
+        }
+    } else if let Some(r) = stored { return Ok(r); }
+    Ok(missing(date, ccy, &format!("未查到 {date} 的汇丰汇率")))
+}
+
+fn missing(date: NaiveDate, ccy: Currency, why: &str) -> RateInfo {
+    if ccy == Currency::Cny {
+        RateInfo { date, currency: ccy, rate: FALLBACK_CNY.parse().ok(), source: RateSource::Fallback, note: format!("{why}，使用 Fallback {FALLBACK_CNY}") }
     } else {
         // 1.13 只对人民币有意义，套用到其他币种会严重算错。
-        RateInfo { date, currency: ccy, rate: None, source: RateSource::Pending, note: format!("没有 {date} 的 {} 汇率，请财务成员先补录", ccy.code()) }
-    })
+        RateInfo { date, currency: ccy, rate: None, source: RateSource::Pending, note: format!("{why}，{} 请财务成员先补录", ccy.code()) }
+    }
+}
+
+/// 最终审核前重新查一次。返回 Some 时必须由财务选定汇率。
+pub fn check(app: &App, p: &Payment) -> Option<RateCheck> {
+    p.check_rate(quote(app, p.txn_date, p.currency, Duration::from_secs(60)))
+}
+
+/// 给仍在使用 Fallback 的申请补查历史牌价，查到就更正（由 `store` 完成）。
+pub fn correct(app: &App) -> Result<()> {
+    let list = db::payments(&app.db(), "p.rate_source='fallback' AND p.status IN('submitted','awaiting_evidence','final_review','returned','draft')", [])?;
+    let days: std::collections::BTreeSet<_> = list.iter().map(|p| (p.txn_date, p.currency.code())).collect();
+    for (date, ccy) in days { resolve(app, date, ccy.parse().map_err(anyhow::Error::msg)?)?; }
+    Ok(())
 }
 
 pub fn alert(app: &App, today_rate: &RateInfo) -> Option<String> {

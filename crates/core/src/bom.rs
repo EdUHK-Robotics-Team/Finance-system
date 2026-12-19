@@ -227,7 +227,10 @@ pub fn to_product(file_name: &str, bom: &Bom, boards: u32) -> Product {
             specs.push(Spec::default());
         }
         let key = if r.lcsc.is_empty() { &r.part } else { &r.lcsc };
-        Sku { specs, qty: r.qty.saturating_mul(boards.max(1)), unit_price: r.unit_price, url: format!("https://so.szlcsc.com/global.html?k={}", pct(key)) }
+        let qty = r.qty.saturating_mul(boards.max(1));
+        let mut s = Sku { specs, qty, unit_price: None, url: format!("https://so.szlcsc.com/global.html?k={}", pct(key)) };
+        s.set_paid(r.unit_price.map(|u| u * Decimal::from(qty)));
+        s
     }).collect();
     let stem = Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("BOM");
     Product { title: format!("PCB 元器件 ({stem})"), url: String::new(), skus }

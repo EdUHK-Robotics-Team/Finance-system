@@ -20,7 +20,6 @@ fn header(ws: &mut Worksheet, cols: &[(&str, f64)]) -> Result<()> {
 
 pub fn export(payments: &[Payment], categories: &[Category]) -> Result<Vec<u8>> {
     let num = Format::new().set_num_format("#,##0.00;[Red]-#,##0.00");
-    let unit = Format::new().set_num_format("#,##0.00####");
     let rate_f = Format::new().set_num_format("0.0000##");
     let warn = Format::new().set_background_color(Color::RGB(0xFFE8B3)).set_font_color(Color::RGB(0x8A4B00));
     let bold = Format::new().set_bold().set_num_format("#,##0.00").set_border_top(FormatBorder::Thin);
@@ -30,7 +29,7 @@ pub fn export(payments: &[Payment], categories: &[Category]) -> Result<Vec<u8>> 
 
     let ws = wb.add_worksheet().set_name("明细 Items")?;
     header(ws, &[("完整编号", 24.0), ("分项编号", 13.0), ("交易日期", 12.0), ("报销人", 18.0), ("购买平台", 18.0), ("Title", 30.0), ("选型", 30.0),
-        ("数量", 7.0), ("单价(原币)", 12.0), ("币种", 7.0), ("金额(原币)", 12.0), ("汇率", 10.0), ("汇率来源", 12.0), ("HK$", 12.0), ("付款方式", 18.0), ("购买链接", 40.0), ("领域", 22.0)])?;
+        ("数量", 7.0), ("币种", 7.0), ("实付(原币)", 12.0), ("汇率", 10.0), ("汇率来源", 12.0), ("HK$", 12.0), ("付款方式", 18.0), ("购买链接", 40.0), ("领域", 22.0)])?;
     let mut r = 1;
     for p in payments {
         let Some(rate) = p.rate else { bail!("{} 还没有锁定汇率，不能导出", p.title()) };
@@ -43,22 +42,21 @@ pub fn export(payments: &[Payment], categories: &[Category]) -> Result<Vec<u8>> 
             ws.write_with_format(r, 5, &l.title, &wrap)?;
             ws.write_with_format(r, 6, &l.spec, &wrap)?;
             if let Some(q) = l.qty { ws.write(r, 7, q)?; }
-            if let Some(u) = l.unit_price { ws.write_with_format(r, 8, f(u), &unit)?; }
-            ws.write(r, 9, p.currency.display_code())?;
-            ws.write_with_format(r, 10, f(l.amount), &num)?;
-            ws.write_with_format(r, 11, f(rate), &rate_f)?;
-            if p.rate_source == RateSource::Fallback { ws.write_with_format(r, 12, "Fallback 汇率", &warn)?; } else { ws.write(r, 12, p.rate_source.label())?; }
-            ws.write_with_format(r, 13, f(l.hkd.unwrap_or_default()), &num)?;
-            ws.write(r, 14, p.pay_label())?;
-            ws.write_string(r, 15, &l.url)?;
-            ws.write_string(r, 16, category(p))?;
+            ws.write(r, 8, p.currency.display_code())?;
+            ws.write_with_format(r, 9, f(l.amount), &num)?;
+            ws.write_with_format(r, 10, f(rate), &rate_f)?;
+            if p.rate_source == RateSource::Fallback { ws.write_with_format(r, 11, "Fallback 汇率", &warn)?; } else { ws.write(r, 11, p.rate_source.label())?; }
+            ws.write_with_format(r, 12, f(l.hkd.unwrap_or_default()), &num)?;
+            ws.write(r, 13, p.pay_label())?;
+            ws.write_string(r, 14, &l.url)?;
+            ws.write_string(r, 15, category(p))?;
             r += 1;
         }
     }
     let total: Decimal = payments.iter().filter_map(|p| p.total_hkd(p.rate)).sum();
-    ws.write_with_format(r, 12, "合计 HK$", &bold)?;
-    ws.write_formula_with_format(r, 13, Formula::new(format!("=SUM(N2:N{r})")).set_result(total.to_string()), &bold)?;
-    if r > 1 { ws.autofilter(0, 0, r - 1, 16)?; }
+    ws.write_with_format(r, 11, "合计 HK$", &bold)?;
+    ws.write_formula_with_format(r, 12, Formula::new(format!("=SUM(M2:M{r})")).set_result(total.to_string()), &bold)?;
+    if r > 1 { ws.autofilter(0, 0, r - 1, 15)?; }
 
     let ws = wb.add_worksheet().set_name("付款 Payments")?;
     header(ws, &[("完整编号", 24.0), ("编号", 8.0), ("类型", 10.0), ("交易日期", 12.0), ("报销人", 18.0), ("内容", 36.0), ("币种", 7.0), ("合计(原币)", 13.0),

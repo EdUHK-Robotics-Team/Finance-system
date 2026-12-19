@@ -44,12 +44,26 @@ pub fn title(p: &Payment) -> String {
     if p.products.len() > 1 { t!("{first} 等 {} 件商品", p.products.len()) } else { first.into() }
 }
 
+/// 列表里的主标题：付款备注比冗长的商品标题好认，没写备注才用商品标题。两者都是用户原文。
+pub fn headline(p: &Payment) -> String {
+    let note = p.note.split_whitespace().collect::<Vec<_>>().join(" ");
+    if note.is_empty() { title(p) } else { note }
+}
+
 // 欢迎页测试也会切换全局语言，不能与翻译断言同时运行。
 #[cfg(test)]
 pub static TEST_LANGUAGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lists_lead_with_the_note() {
+        let mut p = super::Payment::new("a".into(), finance_core::Kind::Reimburse, "2026-12-19".parse().unwrap());
+        p.products[0].title = "收納箱 【包邮】".into();
+        assert_eq!(super::headline(&p), "收納箱 【包邮】");
+        p.note = "\n 工作坊收纳\n放零件 ".into();
+        assert_eq!(super::headline(&p), "工作坊收纳 放零件", "列表只有一行，换行改成空格");
+    }
     use super::*;
     #[test]
     fn only_our_own_words_are_converted() {
