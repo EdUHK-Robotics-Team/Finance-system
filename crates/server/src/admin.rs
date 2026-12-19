@@ -79,7 +79,7 @@ async fn home(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Fields>) ->
             <form method="post" action="/do"><input type="hidden" name="do" value="backup"><button class="s">立即备份</button></form>
             <form method="post" action="/do"><input type="hidden" name="do" value="fx"><button class="s">重新获取汇率</button></form></section>"#);
         b += "<section><h2>队员</h2><table><tr><th>姓名</th><th>邮箱</th><th>缩写</th><th>权限</th><th>Google</th><th></th></tr>";
-        let mut st = c.prepare("SELECT id,name,email,abbr,is_finance,is_admin,disabled,google_sub IS NOT NULL FROM users ORDER BY disabled,name")?;
+        let mut st = c.prepare("SELECT id,name,email,abbr,is_finance,is_admin,disabled,google_sub IS NOT NULL,is_sysadmin FROM users ORDER BY disabled,name")?;
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
             let id: i64 = r.get(0)?;
@@ -87,11 +87,11 @@ async fn home(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Fields>) ->
             let f = |i| r.get::<_, bool>(i);
             let ck = |v: bool| if v { "checked" } else { "" };
             b += &format!(r#"<tr class="{}"><td><input form="u{id}" name="name" value="{}" size="16"></td><td>{}</td><td><input form="u{id}" name="abbr" value="{}" size="5"></td>
-                <td><label><input type="checkbox" form="u{id}" name="finance" {}>财务</label> <label><input type="checkbox" form="u{id}" name="admin" {}>管理员</label> <label><input type="checkbox" form="u{id}" name="disabled" {}>停用</label></td><td>{}</td>
+                <td><label><input type="checkbox" form="u{id}" name="finance" {}>财务</label> <label><input type="checkbox" form="u{id}" name="admin" {}>管理员</label> <label title="可以在客户端修改成员权限、查看服务端版本"><input type="checkbox" form="u{id}" name="sysadmin" {}>系统管理员</label> <label><input type="checkbox" form="u{id}" name="disabled" {}>停用</label></td><td>{}</td>
                 <td><form id="u{id}" method="post" action="/do"><input type="hidden" name="id" value="{id}"><button name="do" value="save">保存</button><button class="s" name="do" value="reset" title="解除 Google 绑定并退出所有设备">重置登录</button></form></td></tr>"#,
-                if f(6)? { "off" } else { "" }, s(1)?, s(2)?, s(3)?, ck(f(4)?), ck(f(5)?), ck(f(6)?), if f(7)? { "已绑定" } else { "未登录过" });
+                if f(6)? { "off" } else { "" }, s(1)?, s(2)?, s(3)?, ck(f(4)?), ck(f(5)?), ck(f(8)?), ck(f(6)?), if f(7)? { "已绑定" } else { "未登录过" });
         }
-        b += r#"</table></section><section><h2>批量添加队员</h2><p>每行一位：<code>邮箱,姓名,缩写(可空),权限(可空，finance / admin)</code></p>
+        b += r#"</table></section><section><h2>批量添加队员</h2><p>每行一位：<code>邮箱,姓名,缩写(可空),权限(可空，finance / admin / sysadmin)</code></p>
             <form method="post" action="/do" style="display:block"><textarea name="csv" placeholder="finance@example.edu,EdUHK Robotics Team,EDU,finance"></textarea><br><button name="do" value="import">添加</button></form></section>"#;
         b += "<section><h2>报销领域</h2><p>填报时选择，用于预算看板的花销占比。停用后不能再选，旧申请仍显示原名称；改名会同时改变旧申请显示的名称。</p><table><tr><th>名称</th><th>申请</th><th></th><th></th></tr>";
         for (i, k) in db::categories(&c)?.iter().enumerate() {
@@ -301,12 +301,12 @@ fn perform(a: &App, h: &HeaderMap, me: &finance_core::User, f: &Fields) -> Resul
             anyhow::ensure!(!get("name").is_empty(), "姓名不能为空");
             anyhow::ensure!(id != me.id || (on("admin") && !on("disabled")), "不能取消自己的管理员权限");
             let email: String = tx.query_row("SELECT email FROM users WHERE id=?1", [id], |r| r.get(0))?;
-            tx.execute("UPDATE users SET name=?1,abbr=?2,is_finance=?3,is_admin=?4,disabled=?5 WHERE id=?6", params![get("name"), abbr, on("finance"), on("admin"), on("disabled"), id]).context("缩写可能已被使用")?;
+            tx.execute("UPDATE users SET name=?1,abbr=?2,is_finance=?3,is_admin=?4,disabled=?5,is_sysadmin=?6 WHERE id=?7", params![get("name"), abbr, on("finance"), on("admin"), on("disabled"), on("sysadmin"), id]).context("缩写可能已被使用")?;
             // 只靠 disabled 标记的话，重新启用后旧登录会复活。
             if on("disabled") { tx.execute("DELETE FROM sessions WHERE user_id=?1", [id])?; }
             // 姓名和缩写出现在编号里，让客户端重新拉取。
             tx.execute("UPDATE payments SET rev=?1 WHERE owner_id=?2", params![db::bump(&tx, "rev")?, id])?;
-            let m = format!("更新 {email}：{} {abbr} 财务={} 管理员={} 停用={}", get("name"), on("finance"), on("admin"), on("disabled"));
+            let m = format!("更新 {email}：{} {abbr} 财务={} 管理员={} 系统管理员={} 停用={}", get("name"), on("finance"), on("admin"), on("sysadmin"), on("disabled"));
             db::audit(&tx, &me.email, &m)?;
             m
         }
@@ -338,8 +338,9 @@ fn perform(a: &App, h: &HeaderMap, me: &finance_core::User, f: &Fields) -> Resul
             for line in get("csv").lines().map(str::trim).filter(|l| !l.is_empty()) {
                 let v: Vec<&str> = line.split([',', '，', '\t']).map(str::trim).collect();
                 let at = |i: usize| v.get(i).copied().unwrap_or("");
-                anyhow::ensure!(matches!(at(3), "" | "finance" | "admin"), "“{line}”：权限只能是 finance 或 admin");
-                db::add_user(&tx, at(0), at(1), at(2), at(3) == "finance", at(3) == "admin").with_context(|| format!("“{line}”"))?;
+                anyhow::ensure!(matches!(at(3), "" | "finance" | "admin" | "sysadmin"), "“{line}”：权限只能是 finance、admin 或 sysadmin");
+                let u = db::add_user(&tx, at(0), at(1), at(2), at(3) == "finance", at(3) == "admin").with_context(|| format!("“{line}”"))?;
+                if at(3) == "sysadmin" { db::make_sysadmin(&tx, u.id)?; }
                 n += 1;
             }
             db::audit(&tx, &me.email, &format!("添加 {n} 位队员"))?;

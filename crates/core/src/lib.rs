@@ -5,6 +5,8 @@ pub mod excel;
 pub mod fo_docx;
 pub mod model;
 pub mod rates;
+pub mod updates;
 
 pub use model::*;
 pub use rates::{History, RateCheck};
+pub use updates::older_than;

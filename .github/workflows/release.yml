@@ -97,6 +97,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: packaging/build-macos.sh
+      # 用真正的安装包走一遍客户端的一键更新
+      - run: packaging/test-update.sh dist/*.dmg
       - uses: actions/upload-artifact@v7
         with: { name: pkg-macos, path: dist/*.dmg, if-no-files-found: error }
 

@@ -306,7 +306,7 @@ impl Backup {
 mod tests {
     use super::*;
     fn user(email: &str) -> User {
-        User { id: 1, email: email.into(), name: "A".into(), abbr: "A".into(), is_finance: false, is_admin: false }
+        User { id: 1, email: email.into(), name: "A".into(), abbr: "A".into(), is_finance: false, is_admin: false, is_sysadmin: false }
     }
 
     #[test]

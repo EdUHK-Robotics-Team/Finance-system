@@ -70,7 +70,7 @@ pub fn new_session(c: &Connection, user: i64, scope: &str) -> Result<String> {
 }
 
 pub fn session_user(c: &Connection, token: &str, scope: &str) -> Result<Option<User>> {
-    Ok(c.query_row("SELECT u.id,u.email,u.name,u.abbr,u.is_finance,u.is_admin FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?1 AND s.scope=?2 AND s.expires_at>?3 AND u.disabled=0",
+    Ok(c.query_row("SELECT u.id,u.email,u.name,u.abbr,u.is_finance,u.is_admin,u.is_sysadmin FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?1 AND s.scope=?2 AND s.expires_at>?3 AND u.disabled=0",
         params![hash(token), scope, Utc::now().timestamp()], db::user_row).optional()?)
 }
 

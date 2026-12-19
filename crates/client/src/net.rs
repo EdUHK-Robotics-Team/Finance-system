@@ -28,6 +28,8 @@ pub enum Cmd {
     FetchEvidence(EvidenceMeta),
     Fx(NaiveDate, Currency),
     ManualRate(ManualRate),
+    Members,
+    SetRoles { changes: Vec<RoleChange>, code: String },
     SetBudget(Budget),
     SetCategory { id: String, category: String, version: i64 },
     Pdf { id: String, to: PathBuf },
@@ -51,7 +53,10 @@ pub enum Msg {
     Purged,
     /// 登录时使用的服务器地址，以及取得的会话。
     LoggedIn(String, Session),
-    Synced { me: User, fx_alert: Option<String>, backup_alert: Option<String>, today_rate: RateInfo, budget: Option<Budget>, categories: Vec<Category>, min_client: String },
+    Synced { me: User, fx_alert: Option<String>, backup_alert: Option<String>, today_rate: RateInfo, budget: Option<Budget>, categories: Vec<Category>, min_client: String, server_version: String },
+    Members(Members),
+    Update(crate::update::State),
+    ServerUpdate(Option<String>),
     /// 本人刚完成的操作带来的新内容，不需要重新核对。
     Acted(String, String),
     Offline(String),
@@ -72,6 +77,8 @@ struct Refused(u16, String);
 impl std::fmt::Display for Refused { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(&self.1) } }
 impl std::error::Error for Refused {}
 fn code(e: &anyhow::Error) -> Option<u16> { e.downcast_ref::<Refused>().map(|r| r.0) }
+
+fn code_is(e: &anyhow::Error, n: u16) -> bool { code(e) == Some(n) }
 
 /// 服务器限速、繁忙或空间不足：稍后重试即可。
 fn wait(e: &anyhow::Error) -> bool { matches!(code(e), Some(408 | 429 | 503 | 507)) }
@@ -239,6 +246,17 @@ impl Worker {
                 let n: usize = self.api()?.send("PUT", "/api/fx", &m)?;
                 self.say(Msg::Info(t!("汇率已保存，更新了 {n} 笔使用 Fallback 的申请")));
                 self.sync()
+            }
+            Cmd::Members => { self.say(Msg::Members(self.api()?.call("GET", "/api/members")?)); Ok(()) }
+            Cmd::SetRoles { changes, code } => {
+                match self.api()?.send::<Members>("PUT", "/api/members", SetRoles { changes, code }) {
+                    Ok(m) => { self.say(Msg::Members(m)); self.say(Msg::Info(t!("权限已保存，对方下次同步后生效").into())); self.sync() }
+                    Err(e) => {
+                        // 别人刚改过：取回最新的，让操作者重新核对。
+                        if code_is(&e, 409) { self.say(Msg::Members(self.api()?.call("GET", "/api/members")?)); }
+                        Err(e)
+                    }
+                }
             }
             Cmd::Pdf { id, to } => {
                 let (p, _) = self.store.lock().unwrap().payment(&id)?.context(t!("找不到申请"))?;
@@ -447,7 +465,7 @@ impl Worker {
             s.set("categories", &serde_json::to_string(&r.categories)?)?;
         }
         self.say(Msg::Changed);
-        self.say(Msg::Synced { me: r.me, fx_alert: r.fx_alert, backup_alert: r.backup_alert, today_rate: r.today_rate, budget: r.budget, categories: r.categories, min_client: r.min_client });
+        self.say(Msg::Synced { me: r.me, fx_alert: r.fx_alert, backup_alert: r.backup_alert, today_rate: r.today_rate, budget: r.budget, categories: r.categories, min_client: r.min_client, server_version: r.server_version });
         busy.map_or(Ok(()), Err)
     }
 }
@@ -523,7 +541,7 @@ mod tests {
         std::env::set_var("FINANCE_NO_KEYCHAIN", "1");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let me = User { id: 1, email: "a@example.com".into(), name: "A".into(), abbr: "A".into(), is_finance: false, is_admin: false };
+        let me = User { id: 1, email: "a@example.com".into(), name: "A".into(), abbr: "A".into(), is_finance: false, is_admin: false, is_sysadmin: false };
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("cache.db")).unwrap();
         store.sign_in(&base, &me, "t").unwrap();
@@ -543,7 +561,7 @@ mod tests {
             assert!(first.starts_with("GET /api/sync?since=0 "), "{first}");
             loop { let mut h = String::new(); r.read_line(&mut h).unwrap(); if h.trim().is_empty() { break; } }
             let rate = RateInfo { date: p.txn_date, currency: Currency::Cny, rate: None, source: RateSource::Pending, note: String::new() };
-            let out = serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me, payments: vec![p], deleted: vec![], fx_alert: None, backup_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new() }).unwrap();
+            let out = serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me, payments: vec![p], deleted: vec![], fx_alert: None, backup_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new(), server_version: String::new() }).unwrap();
             write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).unwrap();
         });
         w.sync().unwrap();
@@ -564,7 +582,7 @@ mod tests {
         std::env::set_var("FINANCE_NO_KEYCHAIN", "1");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let me = User { id: 1, email: "a@example.com".into(), name: "A".into(), abbr: "A".into(), is_finance: false, is_admin: false };
+        let me = User { id: 1, email: "a@example.com".into(), name: "A".into(), abbr: "A".into(), is_finance: false, is_admin: false, is_sysadmin: false };
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("cache.db")).unwrap();
         store.sign_in(&base, &me, "t").unwrap();
@@ -575,7 +593,7 @@ mod tests {
         let w = Worker { store: Arc::new(Mutex::new(store)), tx, ctx: Default::default() };
         let server = std::thread::spawn(move || {
             let rate = RateInfo { date: p.txn_date, currency: Currency::Cny, rate: None, source: RateSource::Pending, note: String::new() };
-            let out = serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me, payments: vec![], deleted: vec![p.id], fx_alert: None, backup_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new() }).unwrap();
+            let out = serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me, payments: vec![], deleted: vec![p.id], fx_alert: None, backup_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new(), server_version: String::new() }).unwrap();
             for (status, data) in [(422, r#"{"error":"invalid"}"#), (200, out.as_str())] {
                 let (mut s, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(s.try_clone().unwrap());
@@ -597,7 +615,7 @@ mod tests {
         std::env::set_var("FINANCE_NO_KEYCHAIN", "1");
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
-        let me = User { id: 1, email: "a@x.hk".into(), name: "A".into(), abbr: "A".into(), is_finance: false, is_admin: false };
+        let me = User { id: 1, email: "a@x.hk".into(), name: "A".into(), abbr: "A".into(), is_finance: false, is_admin: false, is_sysadmin: false };
         let (user, db) = (me.clone(), Arc::new(Mutex::new(None::<Payment>)));
         let saved = db.clone();
         std::thread::spawn(move || {
@@ -628,7 +646,7 @@ mod tests {
                     }
                 } else {
                     let rate = RateInfo { date: "2026-12-18".parse().unwrap(), currency: Currency::Cny, rate: None, source: RateSource::Pending, note: String::new() };
-                    (200, serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me: user.clone(), payments: db.iter().cloned().collect(), deleted: vec![], fx_alert: None, backup_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new() }).unwrap())
+                    (200, serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me: user.clone(), payments: db.iter().cloned().collect(), deleted: vec![], fx_alert: None, backup_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new(), server_version: String::new() }).unwrap())
                 };
                 let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
             }
@@ -680,7 +698,7 @@ mod tests {
         });
         let path = std::env::temp_dir().join(format!("{}.db", uuid::Uuid::new_v4()));
         let mut store = Store::open(&path).unwrap();
-        let me = User { id: 1, email: "a@x.hk".into(), name: "A".into(), abbr: "A".into(), is_finance: true, is_admin: false };
+        let me = User { id: 1, email: "a@x.hk".into(), name: "A".into(), abbr: "A".into(), is_finance: true, is_admin: false, is_sysadmin: false };
         store.sign_in(&base, &me, "t").unwrap();
         let (tx, _rx) = std::sync::mpsc::channel();
         let w = Worker { store: Arc::new(Mutex::new(store)), tx, ctx: Default::default() };

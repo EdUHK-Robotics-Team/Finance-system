@@ -18,7 +18,7 @@ pub struct App {
     pub store: Arc<Mutex<Store>>,
     pub tx: Sender<Cmd>,
     msgs: Receiver<Msg>,
-    msg_tx: Sender<Msg>,
+    pub(crate) msg_tx: Sender<Msg>,
     pub me: Option<User>,
     pub list: Vec<(Payment, bool)>,
     /// 待上传的图片：编号、所属申请、类型、SHA-256。
@@ -37,6 +37,12 @@ pub struct App {
     fx_alert: Option<String>,
     backup_alert: Option<String>,
     outdated: Option<String>,
+    pub(crate) update: crate::update::Updates,
+    pub(crate) server_version: String,
+    pub(crate) members: Option<Members>,
+    pub(crate) members_asked: Option<Instant>,
+    pub(crate) role_edits: HashMap<i64, RoleChange>,
+    pub(crate) role_code: String,
     pub(crate) offline: Option<String>,
     pub(crate) busy: usize,
     pub(crate) next_sync: Instant,
@@ -107,7 +113,7 @@ impl App {
         let mut a = App {
             store, tx, msgs, msg_tx, me, list: vec![], pending: vec![], page: Page::Mine, back: Page::Mine, edit: None, note: String::new(), bom: None,
             confirm_delete: false, viewer: None, textures: HashMap::new(), fetching: HashSet::new(), fx: HashMap::new(), fx_asked: HashMap::new(),
-            fx_alert: None, backup_alert: None, outdated: None, offline: None, busy: 0, next_sync: Instant::now(), last_sync: None, toasts: vec![], search: String::new(), filter: None,
+            fx_alert: None, backup_alert: None, outdated: None, update: Default::default(), server_version: String::new(), members: None, members_asked: None, role_edits: HashMap::new(), role_code: String::new(), offline: None, busy: 0, next_sync: Instant::now(), last_sync: None, toasts: vec![], search: String::new(), filter: None,
             picked: BTreeSet::new(), export_status: Status::Approved, export_evidence: true, rate_date: today(), rate_ccy: Currency::Cny,
             rate_text: String::new(), rate_note: String::new(), server, token: String::new(), login: None, confirm_logout: false, rate_check: None,
             #[cfg(not(any(windows, target_os = "macos")))]
@@ -133,6 +139,7 @@ impl App {
     }
     pub fn ask_paid(&mut self, list: &[Payment]) { self.confirm_paid = Some(list.to_vec()); self.paid_checked = false; self.paid_changed = false; }
     pub fn is_finance(&self) -> bool { self.me.as_ref().is_some_and(|m| m.is_finance) }
+    pub fn is_sysadmin(&self) -> bool { self.me.as_ref().is_some_and(|m| m.is_sysadmin) }
     pub fn my_id(&self) -> i64 { self.me.as_ref().map(|m| m.id).unwrap_or(-1) }
     pub fn soon(&mut self) { self.next_sync = Instant::now() + Duration::from_secs(2); }
 
@@ -230,7 +237,8 @@ impl App {
                 }
                 #[cfg(target_os = "macos")]
                 Msg::RestoreReview(lines) => self.local.review=Some(lines),
-                Msg::Synced { me, fx_alert, backup_alert, today_rate, budget, categories, min_client } => {
+                Msg::Synced { me, fx_alert, backup_alert, today_rate, budget, categories, min_client, server_version } => {
+                    self.server_version = server_version;
                     self.outdated = older_than(env!("CARGO_PKG_VERSION"), &min_client).then_some(min_client);
                     self.budget = budget;
                     self.categories = categories;
@@ -243,6 +251,9 @@ impl App {
                     self.last_sync = Some(chrono::Local::now());
                 }
                 Msg::Acted(id, seen) => if self.reviewed.as_ref().is_some_and(|r| r.0 == id) { self.reviewed = Some((id, seen)); },
+                Msg::Members(m) => { self.members = Some(m); self.role_edits.clear(); self.members_asked = Some(Instant::now()); }
+                Msg::Update(u) => self.update.state = u,
+                Msg::ServerUpdate(v) => self.update.server = v,
                 Msg::CheckRate(a, c) => self.rate_check = Some((a, c)),
                 Msg::Offline(e) => self.offline = Some(e),
                 Msg::Changed => self.reload(),
@@ -260,6 +271,10 @@ impl App {
                     self.budget = None;
                     self.backup_alert = None;
                     self.rate_check = None;
+                    self.members = None;
+                    self.members_asked = None;
+                    self.role_edits.clear();
+                    self.role_code.clear();
                     if refused { self.toast(t!("登录已失效，请重新登录。还没上传的内容保留在本机，登录后会继续上传。"), true); } else { self.toast(t!("已退出登录"), false); }
                 }
                 Msg::Purged => ctx.send_viewport_cmd(ViewportCommand::Close),
@@ -389,7 +404,7 @@ impl App {
             if new.clicked() { self.new_open = true; }
             ui.add_space(14.0);
             let todo = self.list.iter().filter(|(p, _)| matches!(p.status, Status::Submitted | Status::FinalReview)).count();
-            let (finance, admin) = (self.is_finance(), self.me.as_ref().is_some_and(|m| m.is_admin));
+            let (finance, admin) = (self.is_finance(), self.me.as_ref().is_some_and(|m| m.is_admin || m.is_sysadmin));
             let mut nav = vec![(Page::Mine, icon::FILES, t!("我的申请"), 0)];
             if finance {
                 nav.extend([(Page::Review, icon::LIST_CHECKS, t!("审核"), todo), (Page::Budget, icon::CHART_PIE_SLICE, t!("预算看板"), 0), (Page::Export, icon::EXPORT, t!("导出报账"), 0)]);
@@ -933,6 +948,7 @@ impl eframe::App for App {
             Page::Detail(_) => self.detail(ui),
         });
         self.overlays(ctx);
+        self.update_tick(ctx);
         #[cfg(any(windows, target_os = "macos"))]
         self.file_dialog(ctx);
     }
