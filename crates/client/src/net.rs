@@ -43,7 +43,7 @@ pub enum Msg {
     Purged,
     /// 登录时使用的服务器地址，以及取得的会话。
     LoggedIn(String, Session),
-    Synced { me: User, fx_alert: Option<String>, today_rate: RateInfo, budget: Option<Budget>, categories: Vec<Category>, min_client: String },
+    Synced { me: User, fx_alert: Option<String>, backup_alert: Option<String>, today_rate: RateInfo, budget: Option<Budget>, categories: Vec<Category>, min_client: String },
     /// 本人刚完成的操作带来的新内容，不需要重新核对。
     Acted(String, String),
     Offline(String),
@@ -414,7 +414,7 @@ impl Worker {
             s.set("categories", &serde_json::to_string(&r.categories)?)?;
         }
         self.say(Msg::Changed);
-        self.say(Msg::Synced { me: r.me, fx_alert: r.fx_alert, today_rate: r.today_rate, budget: r.budget, categories: r.categories, min_client: r.min_client });
+        self.say(Msg::Synced { me: r.me, fx_alert: r.fx_alert, backup_alert: r.backup_alert, today_rate: r.today_rate, budget: r.budget, categories: r.categories, min_client: r.min_client });
         busy.map_or(Ok(()), Err)
     }
 }
@@ -510,7 +510,7 @@ mod tests {
             assert!(first.starts_with("GET /api/sync?since=0 "), "{first}");
             loop { let mut h = String::new(); r.read_line(&mut h).unwrap(); if h.trim().is_empty() { break; } }
             let rate = RateInfo { date: p.txn_date, currency: Currency::Cny, rate: None, source: RateSource::Pending, note: String::new() };
-            let out = serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me, payments: vec![p], deleted: vec![], fx_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new() }).unwrap();
+            let out = serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me, payments: vec![p], deleted: vec![], fx_alert: None, backup_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new() }).unwrap();
             write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).unwrap();
         });
         w.sync().unwrap();
@@ -542,7 +542,7 @@ mod tests {
         let w = Worker { store: Arc::new(Mutex::new(store)), tx, ctx: Default::default() };
         let server = std::thread::spawn(move || {
             let rate = RateInfo { date: p.txn_date, currency: Currency::Cny, rate: None, source: RateSource::Pending, note: String::new() };
-            let out = serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me, payments: vec![], deleted: vec![p.id], fx_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new() }).unwrap();
+            let out = serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me, payments: vec![], deleted: vec![p.id], fx_alert: None, backup_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new() }).unwrap();
             for (status, data) in [(422, r#"{"error":"invalid"}"#), (200, out.as_str())] {
                 let (mut s, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(s.try_clone().unwrap());
@@ -595,7 +595,7 @@ mod tests {
                     }
                 } else {
                     let rate = RateInfo { date: "2026-12-18".parse().unwrap(), currency: Currency::Cny, rate: None, source: RateSource::Pending, note: String::new() };
-                    (200, serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me: user.clone(), payments: db.iter().cloned().collect(), deleted: vec![], fx_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new() }).unwrap())
+                    (200, serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me: user.clone(), payments: db.iter().cloned().collect(), deleted: vec![], fx_alert: None, backup_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new() }).unwrap())
                 };
                 let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
             }

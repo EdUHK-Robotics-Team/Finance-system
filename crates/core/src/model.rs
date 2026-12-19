@@ -410,6 +410,21 @@ impl Payment {
         })
     }
 
+    /// 疑似与另一笔申请是同一次付款时，返回相同之处。只用于提醒：两次金额相同的购买是正常的。
+    /// `waiting` 是还没上传的付款截图（申请 ID、SHA-256），离线时也要能比较。
+    pub fn similar(&self, other: &Payment, waiting: &[(String, String)]) -> Option<&'static str> {
+        fn shots<'a>(p: &'a Payment, waiting: &'a [(String, String)]) -> impl Iterator<Item = &'a str> {
+            p.evidence.iter().filter(|e| e.kind == EvidenceKind::Payment).map(|e| e.sha256.as_str())
+                .chain(waiting.iter().filter(|w| w.0 == p.id).map(|w| w.1.as_str()))
+        }
+        if other.id == self.id || other.status == Status::Rejected { return None; }
+        if shots(self, waiting).any(|a| shots(other, waiting).any(|b| a == b)) { return Some("付款截图相同"); }
+        let same = self.txn_date == other.txn_date && self.platform == other.platform && self.currency == other.currency
+            && (self.platform != Platform::Other || self.platform_other.trim() == other.platform_other.trim());
+        // 刚新建的空白草稿合计都是 0，不算重复。
+        (same && !self.total().is_zero() && self.total() == other.total()).then_some("日期、平台、币种和金额都相同")
+    }
+
     /// 提交前检查；返回全部问题，方便一次改完。
     pub fn problems(&self, today: NaiveDate) -> Vec<String> {
         let mut e = vec![];
@@ -612,6 +627,9 @@ pub struct SyncResponse {
     pub deleted: Vec<String>,
     /// 非空时所有客户端都显示横幅。
     pub fx_alert: Option<String>,
+    /// 备份连续失败时的提示，只发给财务和管理员。
+    #[serde(default)]
+    pub backup_alert: Option<String>,
     pub today_rate: RateInfo,
     /// 仅发给财务成员；尚未设置时为空。
     #[serde(default)]
@@ -752,6 +770,37 @@ mod tests {
         assert_eq!((s.paid, s.pending, s.pending_count, s.unpriced), (d("100"), d("70"), 3, 1));
         assert_eq!(s.stages.iter().map(|x| x.1).sum::<usize>(), 3);
         assert_eq!(budget_summary(None, &ps).paid, d("1099"));
+    }
+    #[test]
+    fn similar_payments_are_pointed_out() {
+        let mk = |id: &str, price: &str| {
+            let mut p = Payment::new(id.into(), Kind::Reimburse, "2026-10-01".parse().unwrap());
+            p.products = vec![Product { skus: vec![Sku { unit_price: Some(d(price)), ..Default::default() }], ..Default::default() }];
+            p
+        };
+        let shot = |sha: &str, kind| EvidenceMeta { id: sha.into(), kind, sha256: sha.into(), size: 1 };
+        let (a, b) = (mk("a", "10"), mk("b", "10.00"));
+        assert!(a.similar(&b, &[]).unwrap().contains("金额"));
+        assert_eq!(a.similar(&a, &[]), None, "不和自己比较");
+        assert_eq!(mk("a", "0").similar(&mk("b", "0"), &[]), None, "空白草稿");
+        let changes: [fn(&mut Payment); 5] = [|p| p.status = Status::Rejected, |p| p.delivery_fee = Decimal::ONE, |p| p.currency = Currency::Usd,
+            |p| p.platform = Platform::Other, |p| p.txn_date = "2026-10-02".parse().unwrap()];
+        for (i, f) in changes.iter().enumerate() {
+            let mut x = b.clone();
+            f(&mut x);
+            assert_eq!(a.similar(&x, &[]), None, "第 {i} 种");
+        }
+        // 金额不同但付款截图相同；还没上传的截图也算。
+        let (mut x, mut y) = (a.clone(), mk("b", "99"));
+        y.evidence.push(shot("s1", EvidenceKind::Payment));
+        x.evidence.push(shot("s1", EvidenceKind::Photo));
+        assert_eq!(x.similar(&y, &[]), None, "只比较付款截图");
+        assert_eq!(x.similar(&y, &[("a".into(), "s1".into())]), Some("付款截图相同"));
+        assert_eq!(x.similar(&y, &[("c".into(), "s1".into())]), None, "别的申请的截图");
+        x.evidence.push(shot("s1", EvidenceKind::Payment));
+        assert_eq!(x.similar(&y, &[]), Some("付款截图相同"));
+        y.status = Status::Rejected;
+        assert_eq!(x.similar(&y, &[]), None);
     }
     #[test]
     fn tokens_only_go_to_safe_servers() {

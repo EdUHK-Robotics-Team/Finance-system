@@ -70,7 +70,7 @@
 | `categories` | 列出可选的报销领域 |
 | `template` | 输出 JSON 样例 |
 | `check <文件>` | 检查内容，不保存 |
-| `create <文件>` | 建草稿；发现同日期、平台、金额的记录会拒绝，确实是另一笔时加 `--allow-duplicate` |
+| `create <文件>` | 建草稿；发现日期、平台、币种、金额都相同，或付款截图相同的记录会拒绝，确实是另一笔时加 `--allow-duplicate` |
 | `update <id> <文件>` | 用文件内容整体替换（草稿、待补凭证、退回修改状态可用） |
 | `evidence <id> <delivered\|payment\|photo> <图片>...` | 补传凭证 |
 | `submit <id> --confirm-total <合计>` | 提交，需队员先同意 |

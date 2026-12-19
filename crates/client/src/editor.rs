@@ -298,6 +298,18 @@ impl App {
         }
     }
 
+    /// 只提醒，不阻止：两次金额相同的购买是正常的。
+    fn similar_notice(&self, ui: &mut Ui, p: &Payment, mine: bool) {
+        let waiting: Vec<_> = self.pending.iter().filter(|x| x.2 == EvidenceKind::Payment).map(|x| (x.1.clone(), x.3.clone())).collect();
+        // 审核别人的申请时，不和自己没提交的草稿比较。
+        let hits: Vec<_> = self.list.iter().map(|x| &x.0).filter(|o| mine || o.status != Status::Draft)
+            .filter_map(|o| p.similar(o, &waiting).map(|why| format!("· {}\n  {}", o.code().unwrap_or_else(|| lang::title(o)), tr(why)))).collect();
+        if hits.is_empty() { return; }
+        let mut text = format!("{}\n{}", t!("可能与以下申请重复，请先核对。确实是另一笔就可以继续。"), hits[..hits.len().min(4)].join("\n"));
+        if hits.len() > 4 { text += &format!("\n{}", t!("…以及另外 {} 笔", hits.len() - 4)); }
+        notice(ui, &text, pal().amber, pal().amber_soft);
+    }
+
     fn summary(&mut self, ui: &mut Ui, p: &Payment, rate: &Option<RateInfo>, mine: bool, editable: bool) {
         let value = rate.as_ref().and_then(|r| r.rate);
         card(ui, |ui| {
@@ -325,6 +337,7 @@ impl App {
             || (self.is_finance() && (p.status == Status::Approved || (!mine && p.status == Status::AwaitingEvidence)));
         if acts { card(ui, |ui| {
             ui.spacing_mut().button_padding.x = 14.0;
+            if editable || (self.is_finance() && matches!(p.status, Status::Submitted | Status::AwaitingEvidence | Status::FinalReview | Status::Approved)) { self.similar_notice(ui, p, mine); }
             if editable {
                 let mut problems = p.problems(today());
                 problems.extend(p.duplicate_evidence());

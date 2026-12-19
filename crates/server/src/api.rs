@@ -1,4 +1,4 @@
-use crate::{auth, db, fx, limits, App};
+use crate::{auth, backup, db, fx, limits, App};
 use anyhow::{Context, Result};
 use axum::{
     body::Bytes,
@@ -112,8 +112,9 @@ async fn sync(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Since>) -> 
         }
         let mut st = tx.prepare("SELECT id FROM deleted WHERE rev>?1 AND (owner_id=?2 OR ?3)")?;
         for id in st.query_map(params![q.since, me.id, me.is_finance], |r| r.get::<_, String>(0))? { deleted.push(id?); }
+        let backup_alert = if me.is_finance || me.is_admin { backup::alert(&a) } else { None };
         let budget = if me.is_finance { db::budget(&tx)? } else { None };
-        Ok(Json(SyncResponse { rev: db::meta(&tx, "rev")?.parse()?, epoch: db::meta(&tx, "epoch")?, me, payments, deleted, fx_alert, today_rate, budget, categories: db::categories(&tx)?, min_client: MIN_CLIENT.into() }))
+        Ok(Json(SyncResponse { rev: db::meta(&tx, "rev")?.parse()?, epoch: db::meta(&tx, "epoch")?, me, payments, deleted, fx_alert, backup_alert, today_rate, budget, categories: db::categories(&tx)?, min_client: MIN_CLIENT.into() }))
     }).await
 }
 

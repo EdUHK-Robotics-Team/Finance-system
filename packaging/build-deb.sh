@@ -14,6 +14,7 @@ install -Dm755 "$(dirname "$BIN")/eduhk-finance-cli" "$D/usr/bin/eduhk-finance-c
 install -Dm644 crates/client/assets/app-icon.png "$D/usr/share/icons/hicolor/512x512/apps/eduhk-finance.png"
 install -Dm644 crates/client/assets/app-icon.svg "$D/usr/share/icons/hicolor/scalable/apps/eduhk-finance.svg"
 install -Dm644 crates/client/assets/NotoSansSC-LICENSE.txt "$D/usr/share/doc/eduhk-finance/NotoSansSC-LICENSE.txt"
+install -Dm644 LICENSE "$D/usr/share/doc/eduhk-finance/LICENSE"
 mkdir -p "$D/usr/share/applications" "$D/DEBIAN"
 cat > "$D/usr/share/applications/eduhk-finance.desktop" <<X
 [Desktop Entry]

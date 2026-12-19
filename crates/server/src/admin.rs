@@ -68,7 +68,7 @@ async fn home(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Fields>) ->
         let rate = fx::resolve(&a, db::today(), finance_core::Currency::Cny)?;
         let c = a.db();
         let backups = backup::list(&a.cfg);
-        let bk = match (a.backup_error.lock().unwrap().clone(), backups.first()) {
+        let bk = match (backup::health(&a).error.clone(), backups.first()) {
             (Some(e), _) => format!("<span class=bad>备份失败：{}</span>", esc(&e)),
             (None, Some((n, s))) => format!("<span class=ok>正常</span> 最近 {n}（{} KB），共 {} 份", s / 1024, backups.len()),
             _ => "<span class=bad>还没有备份</span>".into(),
@@ -288,7 +288,7 @@ fn perform(a: &App, h: &HeaderMap, me: &finance_core::User, f: &Fields) -> Resul
     let get = |k: &str| f.get(k).map(|s| s.trim()).unwrap_or("");
     let id = || get("id").parse::<i64>().context("缺少用户");
     match get("do") {
-        "backup" => { let p = backup::run(&a.cfg, backup::Kind::Hourly)?; *a.backup_error.lock().unwrap() = None; return Ok(format!("备份完成：{}", p.display())); }
+        "backup" => { let p = backup::run(&a.cfg, backup::Kind::Hourly)?; backup::succeeded(a); return Ok(format!("备份完成：{}", p.display())); }
         "fx" => { fx::refresh(a)?; return Ok("汇率已更新".into()); }
         _ => {}
     }

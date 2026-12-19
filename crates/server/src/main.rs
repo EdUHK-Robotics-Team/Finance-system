@@ -18,6 +18,7 @@ pub struct Config {
     pub backup_hours: i64,
     /// 每小时备份与上传备份各保留几份。
     pub backup_keep: usize,
+    pub backup_retry: std::time::Duration,
     pub google_id: String,
     pub google_secret: String,
     pub hsbc_url: String,
@@ -35,6 +36,8 @@ impl Config {
             backup_dir: get("BACKUP_DIR", "./backups").into(),
             backup_hours: get("BACKUP_INTERVAL_HOURS", "1").parse::<i64>().context("BACKUP_INTERVAL_HOURS")?.max(1),
             backup_keep: get("BACKUP_KEEP", "2").parse::<usize>().context("BACKUP_KEEP")?.max(1),
+            // 只为测试时不用等 5 分钟，不需要写进 .env。
+            backup_retry: std::time::Duration::from_secs(get("BACKUP_RETRY_SECONDS", "300").parse::<u64>().context("BACKUP_RETRY_SECONDS")?.max(1)),
             google_id: get("GOOGLE_CLIENT_ID", ""),
             google_secret: get("GOOGLE_CLIENT_SECRET", ""),
             hsbc_url: get("HSBC_URL", fx::HSBC_URL),
@@ -52,7 +55,7 @@ pub struct App {
     db: Mutex<Connection>,
     pub limits: limits::Limits,
     pub last_fetch: Mutex<Option<(Instant, Option<String>)>>,
-    pub backup_error: Mutex<Option<String>>,
+    pub backup: Mutex<backup::Health>,
 }
 
 const HELP: &str = "finance-server [serve]                      启动服务
@@ -125,7 +128,7 @@ fn serve(cfg: Config, c: Connection) -> Result<()> {
         }
     }
     if cfg.google_id.is_empty() { eprintln!("警告：未配置 GOOGLE_CLIENT_ID，队员无法用 Google 登录"); }
-    let app = Arc::new(App { cfg, db: Mutex::new(c), limits: Default::default(), last_fetch: Mutex::new(None), backup_error: Mutex::new(None) });
+    let app = Arc::new(App { cfg, db: Mutex::new(c), limits: Default::default(), last_fetch: Mutex::new(None), backup: Default::default() });
     let bg = app.clone();
     std::thread::spawn(move || backup::background(&bg));
     let bg = app.clone();
@@ -161,7 +164,7 @@ mod tests {
     #[test]
     fn one_crash_does_not_take_down_the_service() {
         let c = db::open_and_upgrade(Path::new(":memory:"), Path::new(".")).unwrap();
-        let app = App { cfg: Config::from_env().unwrap(), db: Mutex::new(c), limits: Default::default(), last_fetch: Mutex::new(None), backup_error: Mutex::new(None) };
+        let app = App { cfg: Config::from_env().unwrap(), db: Mutex::new(c), limits: Default::default(), last_fetch: Mutex::new(None), backup: Default::default() };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut c = app.db();
             let tx = c.transaction().unwrap();

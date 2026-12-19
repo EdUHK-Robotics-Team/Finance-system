@@ -5,6 +5,7 @@ members = ["crates/core", "crates/server", "crates/client", "crates/cli", "crate
 [workspace.package]
 version = "0.3.0-rc.4"
 edition = "2021"
+license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 finance-core = { path = "crates/core" }

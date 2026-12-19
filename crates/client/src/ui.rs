@@ -21,7 +21,8 @@ pub struct App {
     msg_tx: Sender<Msg>,
     pub me: Option<User>,
     pub list: Vec<(Payment, bool)>,
-    pub pending: Vec<(String, String, EvidenceKind)>,
+    /// 待上传的图片：编号、所属申请、类型、SHA-256。
+    pub pending: Vec<(String, String, EvidenceKind, String)>,
     pub page: Page,
     pub back: Page,
     pub edit: Option<Payment>,
@@ -34,6 +35,7 @@ pub struct App {
     pub fx: HashMap<(NaiveDate, Currency), RateInfo>,
     pub fx_asked: HashMap<(NaiveDate, Currency), Instant>,
     fx_alert: Option<String>,
+    backup_alert: Option<String>,
     outdated: Option<String>,
     pub(crate) offline: Option<String>,
     pub(crate) busy: usize,
@@ -104,7 +106,7 @@ impl App {
         let mut a = App {
             store, tx, msgs, msg_tx, me, list: vec![], pending: vec![], page: Page::Mine, back: Page::Mine, edit: None, note: String::new(), bom: None,
             confirm_delete: false, viewer: None, textures: HashMap::new(), fetching: HashSet::new(), fx: HashMap::new(), fx_asked: HashMap::new(),
-            fx_alert: None, outdated: None, offline: None, busy: 0, next_sync: Instant::now(), last_sync: None, toasts: vec![], search: String::new(), filter: None,
+            fx_alert: None, backup_alert: None, outdated: None, offline: None, busy: 0, next_sync: Instant::now(), last_sync: None, toasts: vec![], search: String::new(), filter: None,
             picked: BTreeSet::new(), export_status: Status::Approved, export_evidence: true, rate_date: today(), rate_ccy: Currency::Cny,
             rate_text: String::new(), rate_note: String::new(), server, token: String::new(), login: None, confirm_logout: false,
             #[cfg(not(any(windows, target_os = "macos")))]
@@ -139,7 +141,7 @@ impl App {
             Ok(mut l) => { l.sort_by(|a, b| (b.0.seq.unwrap_or(i64::MAX), &b.0.updated_at).cmp(&(a.0.seq.unwrap_or(i64::MAX), &a.0.updated_at))); self.list = l; }
             Err(e) => { let m = t!("本地缓存读取失败：{e}"); drop(s); return self.toast(m, true); }
         }
-        self.pending = s.pending().unwrap_or_default().into_iter().map(|p| (p.id, p.payment, p.kind)).collect();
+        self.pending = s.pending().unwrap_or_default().into_iter().map(|p| (p.id, p.payment, p.kind, crate::store::sha256(&p.jpeg))).collect();
         // 引导里的示例不在缓存中，不能当成“已被删除”而关掉。
         if self.tour.is_some() { return; }
         // 打开中的编辑内容以用户输入为准，只刷新服务器字段。
@@ -227,13 +229,14 @@ impl App {
                 }
                 #[cfg(target_os = "macos")]
                 Msg::RestoreReview(lines) => self.local.review=Some(lines),
-                Msg::Synced { me, fx_alert, today_rate, budget, categories, min_client } => {
+                Msg::Synced { me, fx_alert, backup_alert, today_rate, budget, categories, min_client } => {
                     self.outdated = older_than(env!("CARGO_PKG_VERSION"), &min_client).then_some(min_client);
                     self.budget = budget;
                     self.categories = categories;
                     self.me = Some(me);
                     if !self.prefs.toured && self.tour.is_none() { self.start_tour(); }
                     self.fx_alert = fx_alert;
+                    self.backup_alert = backup_alert;
                     self.fx.insert((today_rate.date, today_rate.currency), today_rate);
                     self.offline = None;
                     self.last_sync = Some(chrono::Local::now());
@@ -253,6 +256,7 @@ impl App {
                     self.list.clear();
                     self.textures.clear();
                     self.budget = None;
+                    self.backup_alert = None;
                     if refused { self.toast(t!("登录已失效，请重新登录。还没上传的内容保留在本机，登录后会继续上传。"), true); } else { self.toast(t!("已退出登录"), false); }
                 }
                 Msg::Purged => ctx.send_viewport_cmd(ViewportCommand::Close),
@@ -873,6 +877,11 @@ impl eframe::App for App {
         if let Some(v) = self.outdated.clone() {
             TopBottomPanel::top("outdated").show_separator_line(false).frame(Frame::new().fill(pal().red_soft).inner_margin(Margin::symmetric(26, 10))).show(ctx, |ui| {
                 ui.label(RichText::new(t!("这个版本太旧了（{}），服务器需要 {v} 或更新的版本。请安装新版，否则部分功能无法使用。", env!("CARGO_PKG_VERSION"))).font(FontId::new(13.5, bold())).color(pal().red));
+            });
+        }
+        if let Some(a) = self.backup_alert.clone() {
+            TopBottomPanel::top("backup").show_separator_line(false).frame(Frame::new().fill(pal().red_soft).inner_margin(Margin::symmetric(26, 10))).show(ctx, |ui| {
+                ui.label(RichText::new(with(icon::WARNING, t!("注意：{}", tr(&a)))).font(FontId::new(13.5, bold())).color(pal().red));
             });
         }
         if let Some(a) = self.fx_alert.clone() {

@@ -19,6 +19,7 @@ for S in 16 32 128 256 512; do sips -z $S $S packaging/macos/icon.png --out "$I/
 for S in 16 32 128 256; do D=$((S*2)); sips -z $D $D packaging/macos/icon.png --out "$I/icon_${S}x${S}@2x.png" >/dev/null; done
 iconutil -c icns "$I" -o "$A/Contents/Resources/icon.icns"
 cp crates/client/assets/NotoSansSC-Regular.otf crates/client/assets/NotoSansSC-Bold.otf crates/client/assets/NotoSansSC-LICENSE.txt "$A/Contents/Resources/"
+cp LICENSE "$A/Contents/Resources/LICENSE.txt"
 cat > "$A/Contents/Info.plist" <<X
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

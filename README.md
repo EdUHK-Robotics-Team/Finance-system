@@ -42,4 +42,8 @@ cargo run -p finance-client
 
 ## 许可
 
+Copyright © 2026 Steven Zhang Yancheng
+
+代码以 [GNU AGPL 3.0](LICENSE) 授权（`AGPL-3.0-only`）。修改后分发，或作为网络服务提供给他人使用时，必须以同样的许可提供对应的源代码。队徽、字体等第三方素材按各自的授权。
+
 队徽来自 [brand-assets](https://github.com/EdUHK-Robotics-Team/brand-assets)，仅限队伍使用。字体为 Noto Sans SC（SIL OFL 1.1）。
