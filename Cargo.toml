@@ -18,7 +18,7 @@ sha2 = "0.10"
 rand = "0.9"
 base64 = "0.22"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
-ureq = { version = "2", features = ["json"] }
+ureq = { version = "3", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
