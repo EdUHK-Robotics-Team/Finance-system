@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn sample_is_ready_to_submit() {
-        let me = User { id: 1, email: String::new(), name: "Demo".into(), abbr: "DEM".into(), is_finance: false, is_admin: false };
+        let me = User { id: 1, email: String::new(), name: "Demo".into(), abbr: "DEM".into(), is_finance: false, is_admin: false, is_sysadmin: false };
         assert_eq!(sample(&me, None).problems(today()), Vec::<String>::new());
     }
 }

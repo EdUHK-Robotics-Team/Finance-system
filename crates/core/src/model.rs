@@ -178,6 +178,45 @@ pub struct User {
     pub abbr: String,
     pub is_finance: bool,
     pub is_admin: bool,
+    /// 系统管理员：在客户端修改成员权限、查看服务端版本。
+    #[serde(default)]
+    pub is_sysadmin: bool,
+}
+
+/// 可以互相叠加的身份。都没有就是普通队员。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Roles { pub finance: bool, pub admin: bool, pub sysadmin: bool }
+
+impl User {
+    pub fn roles(&self) -> Roles { Roles { finance: self.is_finance, admin: self.is_admin, sysadmin: self.is_sysadmin } }
+}
+impl Roles {
+    pub fn labels(self) -> Vec<&'static str> {
+        [(self.sysadmin, "系统管理员"), (self.admin, "管理员"), (self.finance, "财务")].into_iter().filter(|x| x.0).map(|x| x.1).collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Member { pub user: User, pub disabled: bool }
+/// 只发给系统管理员。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Members {
+    pub list: Vec<Member>,
+    /// 操作者开启了两步验证，修改时要带动态码。
+    pub needs_code: bool,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoleChange {
+    pub id: i64,
+    /// 操作者看到的原身份；与现在不同就拒绝，避免盖掉别人刚做的修改。
+    pub was: Roles,
+    pub now: Roles,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SetRoles {
+    pub changes: Vec<RoleChange>,
+    #[serde(default)]
+    pub code: String,
 }
 
 /// 一笔付款，对应编号 34。
@@ -652,12 +691,9 @@ pub struct SyncResponse {
     /// 能正常使用的最低客户端版本；更旧的客户端会提示更新。
     #[serde(default)]
     pub min_client: String,
-}
-
-/// 比较 "0.2.0" 这样的版本号；无法识别时视为不旧，避免误报。
-pub fn older_than(have: &str, need: &str) -> bool {
-    let parse = |s: &str| s.split('.').map(|x| x.parse::<u64>().ok()).collect::<Option<Vec<_>>>();
-    matches!((parse(have), parse(need)), (Some(a), Some(b)) if a < b)
+    /// 客户端更新到的版本不能超过它；系统管理员据此得知服务端是否需要升级。
+    #[serde(default)]
+    pub server_version: String,
 }
 
 /// 报销领域。由管理员设定；不删除，只停用，旧申请才能一直显示名称。
@@ -877,7 +913,7 @@ mod tests {
         p
     }
     fn user(id: i64, fin: bool) -> User {
-        User { id, email: String::new(), name: "n".into(), abbr: "N".into(), is_finance: fin, is_admin: false }
+        User { id, email: String::new(), name: "n".into(), abbr: "N".into(), is_finance: fin, is_admin: false, is_sysadmin: false }
     }
 
     #[test]

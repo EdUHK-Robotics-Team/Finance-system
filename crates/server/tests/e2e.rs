@@ -727,3 +727,52 @@ fn past_rates_are_verified_before_approval() {
     drop(s);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// 系统管理员在客户端改权限；其他人（包括管理员）不行。
+#[test]
+fn sysadmin_changes_roles_from_the_client() {
+    let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
+    run(&dir, &["add-user", "s@example.edu", "Sys Chan", "sysadmin"]);
+    run(&dir, &["add-user", "a@example.edu", "Ann Lee"]);
+    run(&dir, &["add-user", ADMIN, "Test Admin", "admin"]);
+    let [sys, ann, adm] = ["s@example.edu", "a@example.edu", ADMIN].map(|e| run(&dir, &["client-token", e]));
+    let up = Arc::new(Mutex::new(true));
+    let s = start(dir.clone(), up.clone(), fake_hsbc(up));
+    let set = |t: &str, changes: Vec<RoleChange>, code: &str| req(&s, t, "PUT", "/api/members", Some(json!(SetRoles { changes, code: code.into() })));
+    let me = |t: &str| -> SyncResponse { serde_json::from_value(req(&s, t, "GET", "/api/sync", None).1).unwrap() };
+    assert_eq!(me(&ann).server_version, env!("CARGO_PKG_VERSION"));
+    let (none, fin) = (Roles::default(), Roles { finance: true, ..Default::default() });
+    let (sid, aid) = (me(&sys).me.id, me(&ann).me.id);
+    let up_ann = || vec![RoleChange { id: aid, was: none, now: fin }];
+    for t in [&ann, &adm] {
+        assert_eq!(req(&s, t, "GET", "/api/members", None).0, 403);
+        assert_eq!(set(t, up_ann(), "").0, 403);
+    }
+    let m: Members = serde_json::from_value(req(&s, &sys, "GET", "/api/members", None).1).unwrap();
+    assert!(m.list.len() == 3 && !m.needs_code);
+
+    assert_eq!(set(&sys, up_ann(), "").0, 200);
+    assert!(me(&ann).me.is_finance);
+    assert_eq!(set(&sys, up_ann(), "").0, 409, "看到的是旧权限");
+    let own = Roles { sysadmin: true, ..Default::default() };
+    // 一批里有一项不行，整批都不生效
+    assert_eq!(set(&sys, vec![RoleChange { id: aid, was: fin, now: none }, RoleChange { id: sid, was: own, now: none }], "").0, 422);
+    assert!(me(&ann).me.is_finance && me(&sys).me.is_sysadmin);
+
+    // 开启两步验证后必须带动态码（密钥用 RFC 6238 的测试值）
+    let db = rusqlite::Connection::open(dir.join("data/finance.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute("INSERT INTO totp(user_id,secret,enabled,last_step,created_at) VALUES(?1,'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',1,0,'')", [sid]).unwrap();
+    let hash: String = { use sha2::Digest; sha2::Sha256::digest("AAAAABBBBB").iter().map(|b| format!("{b:02x}")).collect() };
+    db.execute("INSERT INTO recovery_codes VALUES(?1,?2)", rusqlite::params![sid, hash]).unwrap();
+    let down = || vec![RoleChange { id: aid, was: fin, now: none }];
+    assert_eq!(set(&sys, down(), "").0, 422);
+    assert_eq!(set(&sys, down(), "ZZZZZ-ZZZZZ").0, 422);
+    assert!(me(&ann).me.is_finance);
+    assert_eq!(set(&sys, down(), "AAAAA-BBBBB").0, 200);
+    assert!(!me(&ann).me.is_finance);
+    let log: i64 = db.query_row("SELECT count(*) FROM audit WHERE actor='s@example.edu' AND text LIKE '在客户端修改 a@example.edu 的权限%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(log, 2);
+    drop((db, s));
+    std::fs::remove_dir_all(dir).unwrap();
+}

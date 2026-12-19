@@ -72,6 +72,8 @@ pub const MIGRATIONS: &[Step] = &[
     |c| Ok(c.execute_batch("
         CREATE TABLE totp(user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, secret TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, last_step INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
         CREATE TABLE recovery_codes(user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, hash TEXT NOT NULL, PRIMARY KEY(user_id, hash)) WITHOUT ROWID;")?),
+    // 4：系统管理员。升级后没有人自动获得，由管理员在控制台勾选。
+    |c| Ok(c.execute_batch("ALTER TABLE users ADD COLUMN is_sysadmin INTEGER NOT NULL DEFAULT 0;")?),
 ];
 
 /// 当前程序使用的数据库版本。
@@ -183,10 +185,12 @@ pub fn event(c: &Connection, payment: &str, actor: &str, text: &str) -> Result<(
     Ok(())
 }
 
-pub const USER_COLS: &str = "id,email,name,abbr,is_finance,is_admin";
+pub const USER_COLS: &str = "id,email,name,abbr,is_finance,is_admin,is_sysadmin";
 pub fn user_row(r: &Row) -> rusqlite::Result<User> {
-    Ok(User { id: r.get(0)?, email: r.get(1)?, name: r.get(2)?, abbr: r.get(3)?, is_finance: r.get(4)?, is_admin: r.get(5)? })
+    Ok(User { id: r.get(0)?, email: r.get(1)?, name: r.get(2)?, abbr: r.get(3)?, is_finance: r.get(4)?, is_admin: r.get(5)?, is_sysadmin: r.get(6)? })
 }
+
+pub fn make_sysadmin(c: &Connection, id: i64) -> Result<()> { c.execute("UPDATE users SET is_sysadmin=1 WHERE id=?1", [id])?; Ok(()) }
 
 pub fn add_user(c: &Connection, email: &str, name: &str, abbr: &str, finance: bool, admin: bool) -> Result<User> {
     let (email, name) = (email.trim().to_lowercase(), name.trim());
@@ -200,7 +204,7 @@ pub fn add_user(c: &Connection, email: &str, name: &str, abbr: &str, finance: bo
     anyhow::ensure!(!taken.iter().any(|t| t.eq_ignore_ascii_case(&abbr)), "缩写 {abbr} 已被使用");
     c.execute("INSERT INTO users(email,name,abbr,is_finance,is_admin,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
         params![email, name, abbr, finance, admin, now_str()])?;
-    Ok(User { id: c.last_insert_rowid(), email, name: name.into(), abbr, is_finance: finance, is_admin: admin })
+    Ok(User { id: c.last_insert_rowid(), email, name: name.into(), abbr, is_finance: finance, is_admin: admin, is_sysadmin: false })
 }
 
 pub fn check_abbr(s: &str) -> Result<String> {
@@ -369,6 +373,22 @@ mod upgrade_tests {
         assert_eq!(crate::totp::verify(&c, 3, "AAAAA-BBBBB", 59).unwrap(), Some(crate::totp::Used::Recovery));
         assert_eq!(crate::totp::verify(&c, 3, "287082", 59).unwrap(), Some(crate::totp::Used::Code));
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// 版本 4 的样本：身份原样保留；从版本 3 升级时没有人自动成为系统管理员。
+    #[test]
+    fn sysadmin_is_kept_but_never_granted_by_upgrade() {
+        for (sql, want) in [(include_str!("../tests/fixtures/v3.sql"), vec![]), (include_str!("../tests/fixtures/v4.sql"), vec![3])] {
+            let d = dir();
+            std::fs::create_dir_all(&d).unwrap();
+            let c = Connection::open(d.join("finance.db")).unwrap();
+            c.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+            c.execute_batch(sql).unwrap();
+            let c = upgrade(c, &d.join("b"), MIGRATIONS).unwrap();
+            let ids: Vec<i64> = c.prepare("SELECT id FROM users WHERE is_sysadmin=1").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+            assert_eq!((ids, payments(&c, "1", []).unwrap().len(), count(&c, "users")), (want, 7, 3));
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 
     /// 新程序直接读 0.1.0 的数据库：每笔申请的每个字段都要读得出来。

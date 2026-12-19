@@ -35,6 +35,9 @@ pub fn sha256(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// 下载的安装包放在资料文件夹里，随资料一起清除。
+pub const UPDATES: &str = "updates";
+
 pub struct Pending { pub id: String, pub payment: String, pub kind: EvidenceKind, pub jpeg: Vec<u8> }
 
 fn remove_db(dir: &Path) -> bool {
@@ -45,6 +48,7 @@ fn remove_db(dir: &Path) -> bool {
 fn erase(dir: &Path) -> bool {
     // 钥匙串条目以文件夹的真实路径为名，必须在删除文件夹之前处理。
     finance_secret::delete(dir);
+    let _ = std::fs::remove_dir_all(dir.join(UPDATES));
     let gone = remove_db(dir);
     let _ = std::fs::remove_dir(dir);
     gone
@@ -464,7 +468,7 @@ mod tests {
         s.pushed(&now.clone(), &now).unwrap();
         assert!(!s.payment("a").unwrap().unwrap().1);
     }
-    fn user(email: &str) -> User { User { id: 1, email: email.into(), name: "A".into(), abbr: "A".into(), is_finance: false, is_admin: false } }
+    fn user(email: &str) -> User { User { id: 1, email: email.into(), name: "A".into(), abbr: "A".into(), is_finance: false, is_admin: false, is_sysadmin: false } }
     #[test]
     fn signing_in_again_never_loses_unsent_work() {
         let mut s = store();

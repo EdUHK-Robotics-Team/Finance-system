@@ -63,7 +63,7 @@ pub struct App {
 }
 
 const HELP: &str = "finance-server [serve]                      启动服务
-finance-server add-user 邮箱 姓名 [finance] [admin]  添加队员
+finance-server add-user 邮箱 姓名 [finance] [admin] [sysadmin]  添加队员
 finance-server admin-token 邮箱             生成管理控制台一次性口令
 finance-server reset-2fa 邮箱               关闭某位管理员的两步验证（手机和恢复码都丢失时）
 finance-server client-token 邮箱            生成客户端会话（Google 不可用时应急）
@@ -90,6 +90,7 @@ fn main() -> Result<()> {
         [] | ["serve"] => serve(cfg, c),
         ["add-user", email, name, ref roles @ ..] => {
             let u = db::add_user(&c, email, name, "", roles.contains(&"finance"), roles.contains(&"admin"))?;
+            if roles.contains(&"sysadmin") { db::make_sysadmin(&c, u.id)?; }
             db::audit(&c, "命令行", &format!("添加 {}", u.email))?;
             println!("已添加 {} {}", u.abbr, u.email);
             Ok(())
@@ -127,7 +128,8 @@ fn serve(cfg: Config, c: Connection) -> Result<()> {
         let n: i64 = c.query_row("SELECT count(*) FROM users", [], |r| r.get(0))?;
         if n == 0 && !email.is_empty() {
             let name = std::env::var("BOOTSTRAP_ADMIN_NAME").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| email.split('@').next().unwrap().into());
-            db::add_user(&c, &email, &name, "", false, true)?;
+            let u = db::add_user(&c, &email, &name, "", false, true)?;
+            db::make_sysadmin(&c, u.id)?;
             println!("已创建首位管理员 {email}");
         }
     }

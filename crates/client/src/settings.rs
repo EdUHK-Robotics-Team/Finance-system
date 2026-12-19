@@ -23,12 +23,15 @@ pub struct Prefs {
     pub welcomed: bool,
     /// 已看过新手引导。
     pub toured: bool,
+    /// 后台下载新版本；安装仍要使用者确认。
+    #[serde(default)]
+    pub auto_update: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
         let l = sys_locale::get_locale().unwrap_or_default().to_lowercase().replace('_', "-");
-        Prefs { trad: l.contains("hant") || ["zh-hk", "zh-tw", "zh-mo"].iter().any(|x| l.starts_with(x)), look: Look::System, welcomed: false, toured: false }
+        Prefs { trad: l.contains("hant") || ["zh-hk", "zh-tw", "zh-mo"].iter().any(|x| l.starts_with(x)), look: Look::System, welcomed: false, toured: false, auto_update: false }
     }
 }
 
@@ -136,7 +139,7 @@ impl App {
         #[cfg(any(windows, target_os = "macos"))]
         let tab = {
             ui.horizontal(|ui|{
-                for (i,title) in [t!("语言与外观"),t!("账号"),t!("本机资料"),t!("帮助")].into_iter().enumerate(){
+                for (i,title) in [t!("语言与外观"),t!("账号"),t!("本机资料"),t!("更新与帮助")].into_iter().enumerate(){
                     if ui.selectable_label(self.local.tab==i,title).clicked(){self.local.tab=i;self.local.refresh_size();}
                 }
             });
@@ -155,8 +158,8 @@ impl App {
                     let m = self.me.clone();
                     Grid::new("account").num_columns(2).spacing(vec2(18.0, 8.0)).show(ui, |ui| {
                         if let Some(m) = &m {
-                            let role = match (m.is_finance, m.is_admin) { (true, true) => t!("财务、管理员"), (true, false) => t!("财务"), (false, true) => t!("管理员"), _ => t!("普通成员") };
-                            for (k, v) in [(t!("姓名"), format!("{}  ({})", m.name, m.abbr)), (t!("邮箱"), m.email.clone()), (t!("身份"), role.to_string()), (t!("服务器"), self.server.clone()),
+                            let role = if m.roles() == Roles::default() { t!("普通成员").to_string() } else { m.roles().labels().into_iter().map(lang::tr).collect::<Vec<_>>().join("、") };
+                            for (k, v) in [(t!("姓名"), format!("{}  ({})", m.name, m.abbr)), (t!("邮箱"), m.email.clone()), (t!("身份"), role), (t!("服务器"), self.server.clone()),
                                 (t!("登录信息"), if self.store.lock().unwrap().keychain { t!("保存在系统钥匙串") } else { t!("保存在本机文件（这台电脑没有可用的钥匙串）") }.to_string())] {
                                 ui.label(muted(k));
                                 ui.label(v);
@@ -189,6 +192,7 @@ impl App {
                 ui.label(muted(t!("卸载程序不会删除这些资料。不再使用这台电脑时，请先在这里清除。")));
             });
             if tab.is_none_or(|i| i == 3) {
+                self.update_card(ui);
                 card(ui, |ui| {
                     heading(ui, icon::QUESTION, t!("帮助"));
                     ui.horizontal(|ui| {
@@ -197,7 +201,6 @@ impl App {
                     });
                     #[cfg(target_os="macos")]
                     ui.label(muted(t!("Finder 和 AppCleaner 仍可删除本机资料。清理前请先同步，并将未上传的草稿和凭证备份到另一块磁盘。")));
-                    ui.label(muted(t!("版本 {}", env!("CARGO_PKG_VERSION"))));
                 });
             }
         });
@@ -226,11 +229,12 @@ impl App {
                 });
                 self.rates_cards(ui);
             }
-            card(ui, |ui| {
+            if self.is_sysadmin() { self.members_card(ui); self.server_card(ui); }
+            else { card(ui, |ui| {
                 heading(ui, icon::USERS_THREE, t!("成员与权限"));
                 ui.label(t!("添加成员、设定财务或管理员身份、修改姓名缩写，都在服务器的管理控制台进行。"));
                 ui.label(muted(if self.me.as_ref().is_some_and(|m| m.is_admin) { t!("控制台只能从服务器本机打开，步骤见项目文件 docs/部署与管理.md。") } else { t!("需要更改时，请联系管理员。") }));
-            });
+            }); }
         });
     }
 

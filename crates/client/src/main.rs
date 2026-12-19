@@ -10,6 +10,7 @@ mod store;
 mod theme;
 mod tour;
 mod ui;
+mod update;
 
 use eframe::egui;
 
