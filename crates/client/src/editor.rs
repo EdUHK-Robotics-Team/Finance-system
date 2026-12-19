@@ -146,10 +146,11 @@ impl App {
                             ui.horizontal_wrapped(|ui| {
                                 if ui.available_width() > 420.0 { ui.add_space(58.0); }
                                 ui.label(muted(t!("数量")));
-                                ui.add(DragValue::new(&mut s.qty).range(1..=1_000_000).speed(0.1));
-                                ui.label(muted(t!("单价")));
-                                decimal(ui, id.with("price"), &mut s.unit_price, "0.00", 90.0);
-                                ui.label(format!("= {} {}", p.currency.display_code(), money(s.amount())));
+                                let mut qty = s.qty;
+                                if ui.add(DragValue::new(&mut qty).range(1..=1_000_000).speed(0.1)).changed() { s.set_qty(qty); }
+                                ui.label(muted(t!("实付 {}", p.currency.display_code())));
+                                let mut paid = s.paid();
+                                if decimal(ui, id.with("paid"), &mut paid, "0.00", 90.0) { s.set_paid(paid); }
                                 if !single && ui.small_button(with(icon::TRASH, t!("移除"))).clicked() { drop_sku = Some(j); }
                             });
                         });
@@ -185,6 +186,7 @@ impl App {
                 let mut v = (!p.adjustment.is_zero()).then_some(p.adjustment);
                 if decimal(ui, Id::new((&p.id, "adj")), &mut v, t!("减免填 -5"), 90.0) { p.adjustment = v.unwrap_or_default(); }
             });
+            ui.label(muted(t!("平台已经减掉的价格直接算进各型号的实付；付款时另外用了券，才填优惠。")));
         });
         if rate.as_ref().is_some_and(|r| r.rate.is_none()) { notice(ui, &tr(&rate.as_ref().unwrap().note), pal().red, pal().red_soft); }
     }
@@ -214,8 +216,8 @@ impl App {
         });
         card(ui, |ui| {
             ScrollArea::horizontal().id_salt("lines").show(ui, |ui| {
-                Grid::new("lines").num_columns(6).spacing(vec2(16.0, 10.0)).striped(true).show(ui, |ui| {
-                    for h in [t!("编号"), t!("内容"), t!("数量"), t!("单价"), p.currency.display_code(), "HK$"] { ui.label(muted(h)); }
+                Grid::new("lines").num_columns(5).spacing(vec2(16.0, 10.0)).striped(true).show(ui, |ui| {
+                    for h in [t!("编号"), t!("内容"), t!("数量"), p.currency.display_code(), "HK$"] { ui.label(muted(h)); }
                     ui.end_row();
                     for l in p.lines(p.rate) {
                         ui.label(strong(&l.code, 13.5));
@@ -226,7 +228,6 @@ impl App {
                             if !l.spec.is_empty() { ui.label(muted(&l.spec)); }
                         });
                         ui.label(l.qty.map(|q| q.to_string()).unwrap_or_default());
-                        ui.label(l.unit_price.map(|u| u.normalize().to_string()).unwrap_or_default());
                         ui.label(money(l.amount));
                         ui.label(l.hkd.map(money).unwrap_or_default());
                         ui.end_row();
@@ -418,17 +419,17 @@ impl App {
             ui.label(muted(t!("{} · 识别到 {} 种元器件", b.file, b.bom.rows.len())));
             ui.horizontal(|ui| { ui.label(t!("数量乘以")); ui.add(DragValue::new(&mut b.boards).range(1..=1000)); ui.label(t!("套")); });
             let unpriced = b.bom.rows.iter().filter(|r| r.unit_price.is_none()).count();
-            if unpriced > 0 { notice(ui, &t!("{unpriced} 种元器件在 BOM 中没有单价，导入后需要补填。立创商城的订单导出表带有单价，可直接使用。"), pal().amber, pal().amber_soft); }
+            if unpriced > 0 { notice(ui, &t!("{unpriced} 种元器件在 BOM 中没有单价，导入后需要补填实付金额。立创商城的订单导出表带有单价，会自动算好。"), pal().amber, pal().amber_soft); }
             for w in b.bom.warnings.iter().take(6) { ui.label(RichText::new(lang::skipped(w)).size(12.5).color(pal().amber)); }
             if b.bom.warnings.len() > 6 { ui.label(muted(t!("…另有 {} 行被跳过", b.bom.warnings.len() - 6))); }
             ScrollArea::both().max_height(300.0).show(ui, |ui| Grid::new("bomgrid").striped(true).spacing(vec2(16.0, 6.0)).show(ui, |ui| {
-                for h in [t!("型号"), t!("封装"), t!("立创编号"), t!("位号"), t!("数量"), t!("单价")] { ui.label(muted(h)); }
+                for h in [t!("型号"), t!("封装"), t!("立创编号"), t!("位号"), t!("数量"), t!("金额")] { ui.label(muted(h)); }
                 ui.end_row();
                 for r in &b.bom.rows {
                     for t in [&r.part, &r.footprint, &r.lcsc] { ui.label(t); }
                     ui.add_sized([110.0, 18.0], Label::new(&r.designator).truncate());
                     ui.label((r.qty.saturating_mul(b.boards)).to_string());
-                    ui.label(r.unit_price.map(|d| d.normalize().to_string()).unwrap_or("—".into()));
+                    ui.label(r.unit_price.map(|d| money(d * Decimal::from(r.qty.saturating_mul(b.boards)))).unwrap_or("—".into()));
                     ui.end_row();
                 }
             }));

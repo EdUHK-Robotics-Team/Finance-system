@@ -22,6 +22,7 @@ pub struct Config {
     pub google_id: String,
     pub google_secret: String,
     pub hsbc_url: String,
+    pub history_url: String,
     pub rate_field: String,
     pub user_quota_mb: u64,
     pub min_free_mb: u64,
@@ -41,6 +42,8 @@ impl Config {
             google_id: get("GOOGLE_CLIENT_ID", ""),
             google_secret: get("GOOGLE_CLIENT_SECRET", ""),
             hsbc_url: get("HSBC_URL", fx::HSBC_URL),
+            // 只供测试改用假接口，不需要写进 .env。
+            history_url: get("HSBC_HISTORY_URL", finance_core::rates::HISTORY_URL),
             rate_field,
             user_quota_mb: get("USER_QUOTA_MB", "1024").parse().context("USER_QUOTA_MB")?,
             min_free_mb: get("MIN_FREE_MB", "500").parse().context("MIN_FREE_MB")?,
@@ -55,6 +58,7 @@ pub struct App {
     db: Mutex<Connection>,
     pub limits: limits::Limits,
     pub last_fetch: Mutex<Option<(Instant, Option<String>)>>,
+    pub history: fx::Cache,
     pub backup: Mutex<backup::Health>,
 }
 
@@ -128,12 +132,13 @@ fn serve(cfg: Config, c: Connection) -> Result<()> {
         }
     }
     if cfg.google_id.is_empty() { eprintln!("警告：未配置 GOOGLE_CLIENT_ID，队员无法用 Google 登录"); }
-    let app = Arc::new(App { cfg, db: Mutex::new(c), limits: Default::default(), last_fetch: Mutex::new(None), backup: Default::default() });
+    let app = Arc::new(App { cfg, db: Mutex::new(c), limits: Default::default(), last_fetch: Mutex::new(None), history: Default::default(), backup: Default::default() });
     let bg = app.clone();
     std::thread::spawn(move || backup::background(&bg));
     let bg = app.clone();
     std::thread::spawn(move || loop {
         if let Err(e) = fx::refresh(&bg) { eprintln!("汇率更新失败: {e:#}"); }
+        if let Err(e) = fx::correct(&bg) { eprintln!("汇率更正失败: {e:#}"); }
         std::thread::sleep(std::time::Duration::from_secs(1800));
     });
     let addr = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.into());
@@ -164,7 +169,7 @@ mod tests {
     #[test]
     fn one_crash_does_not_take_down_the_service() {
         let c = db::open_and_upgrade(Path::new(":memory:"), Path::new(".")).unwrap();
-        let app = App { cfg: Config::from_env().unwrap(), db: Mutex::new(c), limits: Default::default(), last_fetch: Mutex::new(None), backup: Default::default() };
+        let app = App { cfg: Config::from_env().unwrap(), db: Mutex::new(c), limits: Default::default(), last_fetch: Mutex::new(None), history: Default::default(), backup: Default::default() };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut c = app.db();
             let tx = c.transaction().unwrap();

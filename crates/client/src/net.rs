@@ -5,6 +5,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::NaiveDate;
 use finance_core::*;
 use finance_secret::place;
+use rust_decimal::Decimal;
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,6 +20,8 @@ pub enum Cmd {
     Sync,
     /// seen：财务操作时屏幕上那份内容的标识；申请人自己的操作为 None。
     Action { id: String, action: Action, note: String, seen: Option<(i64, String)> },
+    /// 财务核对汇率后通过，使用选定的汇率。
+    ApproveAt(Approval, Decimal),
     Delete(String),
     AddEvidence { payment: String, kind: EvidenceKind, files: Vec<PathBuf> },
     DeleteEvidence(String),
@@ -37,7 +40,12 @@ pub enum Cmd {
     Purge(crate::store::Outstanding),
 }
 
+/// 等待财务选定汇率的审核，内容与点“审核通过”时相同。
+#[derive(Clone)]
+pub struct Approval { pub id: String, pub note: String, pub version: i64, pub seen: String }
+
 pub enum Msg {
+    CheckRate(Approval, RateCheck),
     #[cfg(target_os="macos")]
     RestoreReview(crate::store::archive::Review),
     Purged,
@@ -88,6 +96,13 @@ impl Api {
     fn send<T: DeserializeOwned>(&self, method: &str, path: &str, body: impl Serialize) -> Result<T> { Ok(Self::check(self.req(method, path).send_json(body))?.into_json()?) }
 }
 
+/// 直接向汇丰查过去某一天的卖出价。只发送币种；连不上就算了，由服务端决定。
+fn hsbc(date: NaiveDate, ccy: Currency) -> Option<RateInfo> {
+    if cfg!(test) || ccy == Currency::Hkd || date >= chrono::Local::now().date_naive() { return None; }
+    let h: History = ureq::get(&format!("{}{}", rates::HISTORY_URL, ccy.code())).timeout(Duration::from_secs(8)).call().ok()?.into_json().ok()?;
+    h.at(date, ccy).filter(|q| q.date == date)
+}
+
 pub fn insecure() -> &'static str { t!("服务器地址没有加密，已停止连接。请改用 https:// 开头的地址登录") }
 
 pub struct Worker { pub store: Arc<Mutex<Store>>, pub tx: Sender<Msg>, pub ctx: eframe::egui::Context }
@@ -127,7 +142,10 @@ impl Worker {
             Cmd::Sync => self.sync(),
             Cmd::Action { id, action, note, seen: Some((version, seen)) } => {
                 // 按屏幕上的版本提交，不先同步：内容若已变化，由服务器拒绝，而不是批准没看过的内容。
-                if let Err(e) = self.decide(&id, action, &note, version, &seen) {
+                if let Err(e) = self.decide(&id, action, &note, version, &seen, None) {
+                    if code(&e) == Some(428) {
+                        if let Some(c) = self.api()?.call::<Option<RateCheck>>("GET", &format!("/api/payments/{id}/rate"))? { self.say(Msg::CheckRate(Approval { id, note, version, seen }, c)); return Ok(()); }
+                    }
                     if code(&e) == Some(409) { self.sync()?; }
                     return Err(e);
                 }
@@ -140,10 +158,18 @@ impl Worker {
                 self.say(Msg::Info(t!("已{}", action.show())));
                 self.sync()
             }
+            Cmd::ApproveAt(a, rate) => {
+                if let Err(e) = self.decide(&a.id, Action::Approve, &a.note, a.version, &a.seen, Some(rate)) {
+                    if code(&e) == Some(409) { self.sync()?; }
+                    return Err(e);
+                }
+                self.say(Msg::Info(t!("已{}", Action::Approve.show())));
+                self.sync()
+            }
             Cmd::MarkPaid(list) => {
                 let (mut done, mut failed) = (0, vec![]);
                 for (id, version, seen) in &list {
-                    match self.decide(id, Action::MarkPaid, "", *version, seen) {
+                    match self.decide(id, Action::MarkPaid, "", *version, seen, None) {
                         Ok(()) => done += 1,
                         Err(e) if code(&e) == Some(401) => return Err(e),
                         Err(e) => {
@@ -202,7 +228,13 @@ impl Worker {
                 Ok(())
             }
             Cmd::FetchEvidence(e) => { self.blob(&e)?; self.say(Msg::Evidence(e.sha256)); Ok(()) }
-            Cmd::Fx(date, ccy) => { self.say(Msg::Fx(self.api()?.call("GET", &format!("/api/fx?date={date}&currency={}", ccy.code()))?)); Ok(()) }
+            Cmd::Fx(date, ccy) => {
+                let r = self.api()?.call::<RateInfo>("GET", &format!("/api/fx?date={date}&currency={}", ccy.code()));
+                // 服务端查不到时自己问汇丰，先给申请人一个估算；提交时仍以服务端核验的为准。
+                let own = if r.as_ref().is_ok_and(|r| !matches!(r.source, RateSource::Fallback | RateSource::Pending)) { None } else { hsbc(date, ccy) };
+                self.say(Msg::Fx(match own { Some(q) => q, None => r? }));
+                Ok(())
+            }
             Cmd::ManualRate(m) => {
                 let n: usize = self.api()?.send("PUT", "/api/fx", &m)?;
                 self.say(Msg::Info(t!("汇率已保存，更新了 {n} 笔使用 Fallback 的申请")));
@@ -268,15 +300,16 @@ impl Worker {
     fn act(&self, id: &str, action: Action, note: &str) -> Result<()> {
         let (p, dirty) = self.store.lock().unwrap().payment(id)?.context(t!("这笔申请已不存在，请查看列表"))?;
         if dirty { bail!("{}", t!("修改还没有上传成功，请稍后再试")); }
-        let r: Payment = self.api()?.send("POST", &format!("/api/payments/{id}/action"), ActionRequest { action, note: note.into(), version: p.version, seen: None })?;
+        let rate = (action == Action::Submit).then(|| hsbc(p.txn_date, p.currency)).flatten().and_then(|q| q.rate);
+        let r: Payment = self.api()?.send("POST", &format!("/api/payments/{id}/action"), ActionRequest { action, note: note.into(), version: p.version, seen: None, rate })?;
         self.store.lock().unwrap().pulled(&r)?;
         self.say(Msg::Changed);
         Ok(())
     }
 
     /// 财务操作：只对操作者看到的那一份内容生效。
-    fn decide(&self, id: &str, action: Action, note: &str, version: i64, seen: &str) -> Result<()> {
-        let r: Payment = self.api()?.send("POST", &format!("/api/payments/{id}/action"), ActionRequest { action, note: note.into(), version, seen: Some(seen.into()) })?;
+    fn decide(&self, id: &str, action: Action, note: &str, version: i64, seen: &str, rate: Option<Decimal>) -> Result<()> {
+        let r: Payment = self.api()?.send("POST", &format!("/api/payments/{id}/action"), ActionRequest { action, note: note.into(), version, seen: Some(seen.into()), rate })?;
         self.store.lock().unwrap().pulled(&r)?;
         self.say(Msg::Acted(r.id.clone(), r.seen()));
         self.say(Msg::Changed);

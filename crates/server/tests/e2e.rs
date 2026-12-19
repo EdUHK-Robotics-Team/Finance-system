@@ -37,9 +37,14 @@ fn fake_hsbc(up: Arc<Mutex<bool>>) -> String {
         let mut s = s.unwrap();
         let mut r = BufReader::new(s.try_clone().unwrap());
         let mut line = String::new();
+        let _ = r.read_line(&mut line);
+        let history = line.contains("/history");
+        line.clear();
         while r.read_line(&mut line).unwrap_or(0) > 2 { line.clear(); }
         let at = chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap()).format("%Y-%m-%d %H:%M:%S +0800").to_string();
         let body = json!({"detailRates":[{"ccy":"CNY","lastUpdateDate":at,"ttSelRt":"1.17390"},{"ccy":"USD","lastUpdateDate":at,"ttSelRt":"7.8671"}]}).to_string();
+        let day = |n: i64, r: &str| json!({"dt": format!("{} 23:44:06 +0800", ago(n)), "sellRt": r});
+        let body = if history { json!({"ccy":"CNY","detailRateHistory":[day(30, "1.16540"), day(10, "1.18440")]}).to_string() } else { body };
         let code = if *up.lock().unwrap() { "200 OK" } else { "503 Unavailable" };
         let _ = write!(s, "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
     });
@@ -48,7 +53,7 @@ fn fake_hsbc(up: Arc<Mutex<bool>>) -> String {
 
 fn cmd(dir: &Path, fx: &str) -> Command {
     let mut c = Command::new(BIN);
-    c.env("DATA_DIR", dir.join("data")).env("BACKUP_DIR", dir.join("backups")).env("HSBC_URL", fx);
+    c.env("DATA_DIR", dir.join("data")).env("BACKUP_DIR", dir.join("backups")).env("HSBC_URL", fx).env("HSBC_HISTORY_URL", format!("{fx}/history?ccy="));
     c
 }
 fn run(dir: &Path, args: &[&str]) -> String {
@@ -78,9 +83,10 @@ fn req(s: &Server, token: &str, method: &str, path: &str, body: Option<Value>) -
 }
 fn pay(v: Value) -> Payment { serde_json::from_value(v).unwrap() }
 fn act(s: &Server, t: &str, p: &Payment, a: Action, note: &str) -> (u16, Value) {
-    req(s, t, "POST", &format!("/api/payments/{}/action", p.id), Some(json!(ActionRequest { action: a, note: note.into(), version: p.version, seen: Some(p.seen()) })))
+    req(s, t, "POST", &format!("/api/payments/{}/action", p.id), Some(json!(ActionRequest { action: a, note: note.into(), version: p.version, seen: Some(p.seen()), rate: None })))
 }
 fn today() -> chrono::NaiveDate { chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap()).date_naive() }
+fn ago(days: i64) -> chrono::NaiveDate { today() - chrono::Duration::days(days) }
 fn draft(kind: Kind) -> Payment {
     let mut p = Payment::new(uuid::Uuid::new_v4().to_string(), kind, today());
     let sku = |v: &str, q, u: &str| Sku { specs: vec![Spec { name: "规格".into(), value: v.into() }], qty: q, unit_price: Some(u.parse().unwrap()), url: String::new() };
@@ -648,6 +654,76 @@ fn repeated_backup_failures_reach_finance_and_admins() {
     std::fs::remove_file(&b).unwrap();
     std::fs::rename(&away, &b).unwrap();
     until("恢复后提醒消失", &|| alert(&fin).is_none() && alert(&adm).is_none());
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 过去日期的汇率：服务端自己查历史牌价，终审前再查一次，有疑问时必须由财务选定。
+#[test]
+fn past_rates_are_verified_before_approval() {
+    let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
+    run(&dir, &["add-user", "a@example.edu", "Ann Lee"]);
+    run(&dir, &["add-user", "f@example.edu", "Fin Wong", "finance"]);
+    let [ann, fin] = ["a@example.edu", "f@example.edu"].map(|e| run(&dir, &["client-token", e]));
+    let up = Arc::new(Mutex::new(false));
+    let fx = fake_hsbc(up.clone());
+    let with_rate = |s: &Server, t: &str, p: &Payment, a: Action, rate: &str| req(s, t, "POST", &format!("/api/payments/{}/action", p.id),
+        Some(json!(ActionRequest { action: a, note: String::new(), version: p.version, seen: Some(p.seen()), rate: Some(rate.parse().unwrap()) })));
+    // 提交并补齐凭证，直到最终审核
+    let reach_final = |s: &Server, days: i64, seen_by_client: &str, n: u8| -> Payment {
+        let mut d = draft(Kind::Reimburse);
+        d.txn_date = ago(days);
+        d.products[0].skus[0].set_qty(3);
+        d.products[0].skus[0].set_paid(Some("51.29".parse().unwrap())); // 除不尽
+        let p = pay(req(s, &ann, "PUT", &format!("/api/payments/{}", d.id), Some(json!(d))).1);
+        let (c, v) = with_rate(s, &ann, &p, Action::Submit, seen_by_client);
+        assert_eq!(c, 200, "{v}");
+        let mut p = pay(v);
+        for (i, k) in EvidenceKind::ALL.iter().enumerate() { p = pay(upload(s, &ann, &p, *k, &jpg(n + i as u8)).1); }
+        let p = pay(act(s, &ann, &p, Action::Submit, "").1);
+        assert_eq!(p.status, Status::FinalReview);
+        p
+    };
+    let check = |s: &Server, t: &str, p: &Payment| req(s, t, "GET", &format!("/api/payments/{}/rate", p.id), None);
+
+    // 服务端查不到：用 1.13，记下申请人查到的，财务不选定就不能通过
+    let s = start(dir.clone(), up.clone(), fx.clone());
+    let a = reach_final(&s, 30, "1.1654", 1);
+    assert!(a.rate_source == RateSource::Fallback && a.rate_note.contains("申请人的客户端查到 1.1654，未采用"), "{}", a.rate_note);
+    assert_eq!(act(&s, &fin, &a, Action::Approve, "").0, 428);
+    assert_eq!(check(&s, &ann, &a).0, 403);
+    assert_eq!(check(&s, &fin, &a).1["options"].as_array().unwrap().len(), 1);
+    assert_eq!(with_rate(&s, &fin, &a, Action::Approve, "1.1654").0, 409, "不能采用服务端没有核实的汇率");
+    drop(s);
+
+    // 汇丰恢复后自动更正，旧内容不能再批准
+    *up.lock().unwrap() = true;
+    let s = start(dir.clone(), up.clone(), fx);
+    let latest = |id: &str| -> Payment { serde_json::from_value::<SyncResponse>(req(&s, &fin, "GET", "/api/sync?since=0", None).1).unwrap().payments.into_iter().find(|p| p.id == id).unwrap() };
+    for _ in 0..200 { if latest(&a.id).rate_source == RateSource::Hsbc { break; } std::thread::sleep(Duration::from_millis(50)); }
+    let fixed = latest(&a.id);
+    assert_eq!((fixed.rate_source, fixed.rate), (RateSource::Hsbc, Some("1.1654".parse().unwrap())));
+    assert_eq!(act(&s, &fin, &a, Action::Approve, "").0, 409);
+    assert_eq!(act(&s, &fin, &fixed, Action::Approve, "").0, 200, "与牌价一致，不打扰财务");
+
+    // 当天没有牌价：列出最近一天的，由财务决定
+    let b = reach_final(&s, 9, "1.13", 4);
+    assert!(b.rate_source == RateSource::Fallback && b.rate_note.contains("没有牌价"), "{}", b.rate_note);
+    assert_eq!(act(&s, &fin, &b, Action::Approve, "").0, 428);
+    assert_eq!(check(&s, &fin, &b).1["options"][1]["rate"], json!("1.18440"));
+    assert_eq!(with_rate(&s, &fin, &b, Action::Approve, "9.9").0, 409);
+    let b = pay(with_rate(&s, &fin, &b, Action::Approve, "1.1844").1);
+    assert_eq!((b.status, b.rate_source, b.rate), (Status::Approved, RateSource::Hsbc, Some("1.1844".parse().unwrap())));
+    assert!(b.events.iter().any(|e| e.text.contains("已人工核对汇率，1.13 改为 1.1844")), "{:?}", b.events);
+
+    // 财务录入的与牌价不同：同样要核对，可以保留
+    let m = json!(ManualRate { date: ago(10), currency: Currency::Cny, rate: "1.2".parse().unwrap(), note: "银行单据".into() });
+    assert_eq!(req(&s, &fin, "PUT", "/api/fx", Some(m)).0, 200);
+    let c = reach_final(&s, 10, "1.1844", 7);
+    assert!(c.rate_source == RateSource::Manual && !c.rate_note.contains("未采用"), "{}", c.rate_note);
+    assert_eq!(act(&s, &fin, &c, Action::Approve, "").0, 428);
+    let c = pay(with_rate(&s, &fin, &c, Action::Approve, "1.2").1);
+    assert_eq!((c.status, c.rate_source), (Status::Approved, RateSource::Manual));
     drop(s);
     std::fs::remove_dir_all(dir).unwrap();
 }

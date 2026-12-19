@@ -74,6 +74,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/payments/{id}", put(put_payment).delete(delete_payment))
         .route("/api/payments/{id}/action", post(action))
         .route("/api/payments/{id}/category", put(put_category))
+        .route("/api/payments/{id}/rate", get(rate_check))
         .route("/api/evidence/{id}", get(get_evidence))
         .route("/api/evidence/{id}", delete(delete_evidence))
         .route("/api/fx", get(get_fx).put(put_fx))
@@ -234,10 +235,14 @@ async fn action(State(a): State<Shared>, h: HeaderMap, Path(id): Path<String>, J
             let p = find(&a.db())?;
             (p.rate.is_none() || p.rate_source == RateSource::Fallback).then(|| fx::resolve(&a, p.txn_date, p.currency)).transpose()?
         } else { None };
+        let mut check = None;
         // 终审前逐张打开凭证。之后若有增减，下面的 seen 核对会发现。
         if r.action == Action::Approve {
             let p = find(&a.db())?;
-            if p.status == Status::FinalReview { check_evidence(&a, &p)?; }
+            if p.status == Status::FinalReview {
+                check_evidence(&a, &p)?;
+                check = fx::check(&a, &p);
+            }
         }
         let mut c = a.db();
         let tx = c.transaction()?;
@@ -256,9 +261,14 @@ async fn action(State(a): State<Shared>, h: HeaderMap, Path(id): Path<String>, J
             Action::Submit => {
                 let e = p.problems(db::today());
                 if !e.is_empty() { return bad(e.join("\n")); }
-                if let Some(i) = rate {
-                    if i.rate.is_none() { return bad(i.note); }
+                if let Some(i) = &rate {
+                    if i.rate.is_none() { return bad(i.note.clone()); }
+                }
+                // 汇率没变又没有新的对照时，保留原来的说明，补凭证后再提交才不会丢掉上次的核对记录。
+                if let Some(i) = rate.filter(|i| r.rate.is_some() || (i.rate, i.source) != (p.rate, p.rate_source)) {
                     (p.rate, p.rate_source, p.rate_note) = (i.rate, i.source, i.note);
+                    // 以服务端查到的为准；对不上时留下记录，终审时财务看得到。
+                    if let Some(x) = r.rate.filter(|x| p.rate != Some(*x) && p.rate_source != RateSource::Manual) { p.rate_note += &format!("；申请人的客户端查到 {}，未采用", x.normalize()); }
                 }
                 if p.seq.is_none() { p.seq = Some(db::bump(&tx, "seq")?); }
                 let via = if cli { "经 AI / 命令行" } else { "" };
@@ -268,6 +278,23 @@ async fn action(State(a): State<Shared>, h: HeaderMap, Path(id): Path<String>, J
                 p.purchase_approved = true;
                 p.approved_hkd = p.total_hkd(p.rate);
                 text = format!("批准采购，预算 HK${}", money(p.approved_hkd.unwrap_or_default()));
+            }
+            Action::Approve => {
+                match (&check, r.rate) {
+                    (Some(k), None) => return fail(StatusCode::PRECONDITION_REQUIRED, format!("汇率需要人工核对：{}。如果没有出现选择汇率的窗口，请更新客户端", k.reason)),
+                    (Some(k), Some(x)) => {
+                        let Some(o) = k.options.iter().find(|o| o.rate == Some(x)) else { return fail(StatusCode::CONFLICT, "汇率刚刚有变化，请重新核对") };
+                        if p.rate == Some(x) { text += &format!("，已人工核对汇率，保留 {}", x.normalize()); }
+                        else {
+                            text += &format!("，已人工核对汇率，{} 改为 {}", p.rate.unwrap_or_default().normalize(), x.normalize());
+                            (p.rate, p.rate_source, p.rate_note) = (o.rate, o.source, o.note.clone());
+                        }
+                    }
+                    // 选定后再查时已不需要核对：只有选的就是现在的汇率才继续。
+                    (None, Some(x)) if p.rate != Some(x) => return fail(StatusCode::CONFLICT, "汇率刚刚有变化，请重新核对"),
+                    _ => {}
+                }
+                text += &format!("，HK${}", money(p.total_hkd(p.rate).unwrap_or_default()));
             }
             _ => {}
         }
@@ -372,6 +399,15 @@ struct FxQuery { date: chrono::NaiveDate, currency: Currency }
 
 async fn get_fx(State(a): State<Shared>, h: HeaderMap, Query(q): Query<FxQuery>) -> Res<Json<RateInfo>> {
     blocking(move || { user(&a, &bearer(&h))?; Ok(Json(fx::resolve(&a, q.date, q.currency)?)) }).await
+}
+
+/// 终审前需要财务决定的汇率；不需要时为 null。
+async fn rate_check(State(a): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> Res<Json<Option<RateCheck>>> {
+    blocking(move || {
+        if !user(&a, &bearer(&h))?.is_finance { return fail(StatusCode::FORBIDDEN, "需要财务权限"); }
+        let Some(p) = db::payment(&a.db(), &id)?.filter(|p| p.status != Status::Draft) else { return fail(StatusCode::NOT_FOUND, "找不到这笔申请") };
+        Ok(Json(fx::check(&a, &p)))
+    }).await
 }
 
 async fn put_budget(State(a): State<Shared>, h: HeaderMap, Json(mut b): Json<Budget>) -> Res<Json<Budget>> {

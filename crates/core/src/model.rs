@@ -107,7 +107,8 @@ pub struct Spec {
 pub struct Sku {
     pub specs: Vec<Spec>,
     pub qty: u32,
-    /// None 表示还没有填写；赠品请明确填 0。
+    /// 实付金额 ÷ 数量，只供内部保存，读写请用 `paid` 和 `set_paid`。乘回数量再舍入到分就是实付金额，
+    /// 所以旧数据和旧客户端仍然算得对。None 表示还没有填写；赠品请明确填 0。
     pub unit_price: Option<Decimal>,
     #[serde(default)]
     pub url: String,
@@ -122,6 +123,18 @@ impl Default for Sku {
 impl Sku {
     pub fn amount(&self) -> Decimal {
         round2(self.unit_price.unwrap_or_default() * Decimal::from(self.qty))
+    }
+    /// 这个型号实际付了多少（全部数量）。
+    pub fn paid(&self) -> Option<Decimal> { self.unit_price.map(|_| self.amount()) }
+    pub fn set_paid(&mut self, paid: Option<Decimal>) {
+        // 服务端（包括已发布的版本）最多接受 8 位小数；数量不超过一百万时，误差总小于半分。
+        self.unit_price = paid.map(|a| (round2(a) / Decimal::from(self.qty.max(1))).round_dp(8));
+    }
+    /// 改数量不影响已经付的钱。
+    pub fn set_qty(&mut self, qty: u32) {
+        let paid = self.paid();
+        self.qty = qty;
+        self.set_paid(paid);
     }
     pub fn spec_text(&self) -> String {
         self.specs.iter().map(|s| s.value.trim()).filter(|v| !v.is_empty()).collect::<Vec<_>>().join(" / ")
@@ -214,7 +227,6 @@ pub struct Line {
     pub spec: String,
     pub url: String,
     pub qty: Option<u32>,
-    pub unit_price: Option<Decimal>,
     pub amount: Decimal,
     pub hkd: Option<Decimal>,
 }
@@ -358,7 +370,6 @@ impl Payment {
                     spec: s.spec_text(),
                     url: if s.url.is_empty() { p.url.clone() } else { s.url.clone() },
                     qty: Some(s.qty),
-                    unit_price: s.unit_price,
                     amount,
                     hkd: hkd(amount),
                 });
@@ -376,7 +387,6 @@ impl Payment {
                     spec: String::new(),
                     url: String::new(),
                     qty: None,
-                    unit_price: None,
                     amount,
                     hkd: hkd(amount),
                 });
@@ -464,8 +474,8 @@ impl Payment {
                     e.push(format!("{at}：数量必须大于 0"));
                 }
                 match s.unit_price {
-                    None => e.push(format!("{at}：未填写单价（赠品请填 0）")),
-                    Some(p) if p < Decimal::ZERO => e.push(format!("{at}：单价不能为负数")),
+                    None => e.push(format!("{at}：未填写实付金额（赠品请填 0）")),
+                    Some(p) if p < Decimal::ZERO => e.push(format!("{at}：实付金额不能为负数")),
                     _ => {}
                 }
             }
@@ -482,7 +492,9 @@ impl Payment {
     /// 推荐填写但不阻止提交的内容。
     pub fn suggestions(&self) -> Vec<String> {
         let category = self.category.is_none().then(|| "推荐选择报销领域，用于统计花销占比".to_string());
-        category.into_iter().chain(self.products.iter().enumerate()
+        let coupon = (self.platform == Platform::Pinduoduo && self.adjustment < Decimal::ZERO)
+            .then(|| "拼多多的平台减免请直接算进各型号的实付；确认是付款时另外用的券，才填优惠".to_string());
+        category.into_iter().chain(coupon).chain(self.products.iter().enumerate()
             .filter(|(_, p)| p.url.trim().is_empty() && (p.skus.is_empty() || p.skus.iter().any(|s| !is_url(&s.url))))
             .map(|(i, _)| format!("商品 {}：推荐填写购买链接，方便财务核对；商品已下架可以留空", i + 1)))
             .collect()
@@ -736,6 +748,9 @@ pub struct ActionRequest {
     /// 财务操作必填：操作者屏幕上那份内容的 `Payment::seen()`。
     #[serde(default)]
     pub seen: Option<String>,
+    /// 提交时：申请人的客户端自己查到的汇率，服务端只用来核对。终审时：财务核对后选定的汇率。
+    #[serde(default)]
+    pub rate: Option<Decimal>,
 }
 /// 财务为某一天补录汇率。
 #[derive(Debug, Serialize, Deserialize)]
@@ -907,6 +922,27 @@ mod tests {
         assert_eq!(p.next(Action::Submit, &user(1, false), ""), Ok(Status::Submitted));
         p.purchase_approved = true;
         assert_eq!(p.next(Action::Submit, &user(1, false), ""), Ok(Status::AwaitingEvidence));
+    }
+    #[test]
+    fn paid_amount_survives_any_quantity() {
+        let mut s = Sku::default();
+        assert_eq!(s.paid(), None);
+        for (qty, paid) in [(3, "10.01"), (7, "51.29"), (999_983, "0.01"), (999_983, "99999.99"), (999_999, "51.29"), (1_000_000, "99999.99"), (1, "0")] {
+            s.qty = qty;
+            s.set_paid(Some(d(paid)));
+            let s: Sku = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(s.paid(), Some(d(paid)), "{qty} 件共 {paid}");
+            assert!(s.unit_price.unwrap().scale() <= 8);
+        }
+        (s.qty, s.unit_price) = (2, Some(d("12.5")));
+        assert_eq!(s.paid(), Some(d("25")), "旧申请按单价填写");
+        s.set_qty(4);
+        assert_eq!(s.paid(), Some(d("25")));
+        // 只有一行时，港币与整笔直接换算一致。
+        let mut p = Payment::new("a".into(), Kind::Reimburse, "2026-07-20".parse().unwrap());
+        p.products[0].skus[0].qty = 3;
+        p.products[0].skus[0].set_paid(Some(d("51.29")));
+        assert_eq!(p.total_hkd(Some(d("1.13"))), Some(d("57.96")));
     }
     #[test]
     fn validation() {

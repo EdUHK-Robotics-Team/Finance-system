@@ -18,7 +18,7 @@ fn steps(finance: bool) -> Vec<Step> {
         Step { key: "new", page: Page::Mine, title: t!("从“新建”开始"), lines: vec![
             t!("已经买了：选“报销”。"), t!("还没买：选“采购申请”，财务批准后再买。"), t!("想省时间：选“让 AI 帮我填”，提交前自己核对。"), t!("一次付款建一笔，买了几件商品都放在同一笔里。")] },
         Step { key: "product", page: form(), title: t!("照抄完整的商品标题"), lines: vec![
-            t!("Title 逐字照抄商品页，不要缩写，简体繁体都保持原样。"), t!("每个型号至少填 1 项选型，例如 M3、10mm。"), t!("运费和优惠在下面单独填，不要摊进单价。")] },
+            t!("Title 逐字照抄商品页，不要缩写，简体繁体都保持原样。"), t!("每个型号至少填 1 项选型，例如 M3、10mm。"), t!("每个型号填实际付的总金额，平台减免已经算在里面。"), t!("运费和付款时用的券在下面单独填。")] },
         Step { key: "evidence", page: form(), title: t!("准备三类凭证"), lines: vec![
             t!("物流：页面要能看到“已签收”或“已送达”。"), t!("付款：微信、支付宝或银行记录，金额要看得清。"), t!("实物：多件商品尽量拍在一起。"), t!("货还没到可以先提交取得编号，到货后再补。")] },
         Step { key: "submit", page: form(), title: t!("核对合计，再提交"), lines: vec![
@@ -49,7 +49,8 @@ fn sample(me: &User, category: Option<String>) -> Payment {
     p.products[0].title = "304不锈钢内六角圆柱头螺钉 M3×10 【50颗装】".into();
     p.products[0].url = "https://item.taobao.com/item.htm?id=0".into();
     let s = &mut p.products[0].skus[0];
-    (s.qty, s.unit_price) = (2, Some("12.5".parse().unwrap()));
+    s.qty = 2;
+    s.set_paid(Some(25.into()));
     s.specs[0].value = "M3×10".into();
     p
 }

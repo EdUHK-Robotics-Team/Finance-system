@@ -55,6 +55,7 @@ pub struct App {
     token: String,
     login: Option<Arc<AtomicBool>>,
     pub confirm_logout: bool,
+    rate_check: Option<(net::Approval, RateCheck)>,
     #[cfg(not(any(windows, target_os = "macos")))]
     pub confirm_purge: bool,
     #[cfg(any(windows, target_os = "macos"))]
@@ -108,7 +109,7 @@ impl App {
             confirm_delete: false, viewer: None, textures: HashMap::new(), fetching: HashSet::new(), fx: HashMap::new(), fx_asked: HashMap::new(),
             fx_alert: None, backup_alert: None, outdated: None, offline: None, busy: 0, next_sync: Instant::now(), last_sync: None, toasts: vec![], search: String::new(), filter: None,
             picked: BTreeSet::new(), export_status: Status::Approved, export_evidence: true, rate_date: today(), rate_ccy: Currency::Cny,
-            rate_text: String::new(), rate_note: String::new(), server, token: String::new(), login: None, confirm_logout: false,
+            rate_text: String::new(), rate_note: String::new(), server, token: String::new(), login: None, confirm_logout: false, rate_check: None,
             #[cfg(not(any(windows, target_os = "macos")))]
             confirm_purge: false,
             #[cfg(any(windows, target_os = "macos"))]
@@ -242,6 +243,7 @@ impl App {
                     self.last_sync = Some(chrono::Local::now());
                 }
                 Msg::Acted(id, seen) => if self.reviewed.as_ref().is_some_and(|r| r.0 == id) { self.reviewed = Some((id, seen)); },
+                Msg::CheckRate(a, c) => self.rate_check = Some((a, c)),
                 Msg::Offline(e) => self.offline = Some(e),
                 Msg::Changed => self.reload(),
                 Msg::Evidence(id) => { self.fetching.remove(&id); }
@@ -257,6 +259,7 @@ impl App {
                     self.textures.clear();
                     self.budget = None;
                     self.backup_alert = None;
+                    self.rate_check = None;
                     if refused { self.toast(t!("登录已失效，请重新登录。还没上传的内容保留在本机，登录后会继续上传。"), true); } else { self.toast(t!("已退出登录"), false); }
                 }
                 Msg::Purged => ctx.send_viewport_cmd(ViewportCommand::Close),
@@ -451,12 +454,14 @@ impl App {
                 ui.allocate_ui_with_layout(vec2((ui.available_width() - if p.rate_source == RateSource::Fallback { 350.0 } else { 260.0 }).max(200.0), 44.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.add(Label::new(strong(lang::title(p), 15.0)).truncate().selectable(false));
+                    ui.add(Label::new(strong(lang::headline(p), 15.0)).truncate().selectable(false));
                     let mut sub = format!("{}   ·   {}   ·   {}", p.code().unwrap_or_else(|| t!("未编号").into()), lang::platform(p), p.txn_date);
                     if owner { sub = format!("{}   ·   {sub}", p.owner_name); }
                     if let Some(c) = category_name(&self.categories, p.category.as_deref()) { sub += &format!("   ·   {c}"); }
                     if p.kind == Kind::Purchase { sub += t!("   ·   采购"); }
                     if dirty { sub += t!("   ·   待上传"); }
+                    // 放在最后：太长时只截断它，不挤掉其他信息。
+                    if !p.note.trim().is_empty() { sub += &format!("   ·   {}", lang::title(p)); }
                     ui.add(Label::new(muted(sub)).truncate().selectable(false));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -481,7 +486,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(strong(if review { t!("审核") } else { t!("我的申请") }, 24.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(TextEdit::singleline(&mut self.search).hint_text(with(icon::MAGNIFYING_GLASS, t!("搜索编号、商品、姓名"))).desired_width(220.0).margin(vec2(10.0, 7.0)));
+                ui.add(TextEdit::singleline(&mut self.search).hint_text(with(icon::MAGNIFYING_GLASS, t!("搜索编号、备注、商品、姓名"))).desired_width(220.0).margin(vec2(10.0, 7.0)));
             });
         });
         let mine = self.my_id();
@@ -497,7 +502,7 @@ impl App {
         ui.add_space(6.0);
         let q = self.search.trim().to_lowercase();
         let shown: Vec<_> = scope.into_iter().filter(|(p, _)| match self.filter { Some(s) => p.status == s, None => !review || waiting(p.status) })
-            .filter(|(p, _)| q.is_empty() || format!("{} {} {}", p.code().unwrap_or_default(), p.owner_name, p.products.iter().map(|x| x.title.as_str()).collect::<String>()).to_lowercase().contains(&q)).collect();
+            .filter(|(p, _)| q.is_empty() || format!("{} {} {} {}", p.code().unwrap_or_default(), p.owner_name, p.note, p.products.iter().map(|x| x.title.as_str()).collect::<String>()).to_lowercase().contains(&q)).collect();
         if shown.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(90.0);
@@ -551,7 +556,7 @@ impl App {
                     let mut on = self.picked.contains(&p.id);
                     if ui.checkbox(&mut on, p.code().unwrap_or_default()).changed() { if on { self.picked.insert(p.id.clone()); } else { self.picked.remove(&p.id); } }
                     ui.label(&p.owner_name);
-                    ui.add_sized([260.0, 20.0], Label::new(lang::title(p)).truncate());
+                    ui.add_sized([260.0, 20.0], Label::new(lang::headline(p)).truncate()).on_hover_text(lang::title(p));
                     ui.label(format!("{} {}", p.currency.display_code(), money(p.total())));
                     ui.label(strong(format!("HK$ {}", money(p.total_hkd(p.rate).unwrap_or_default())), 14.0));
                     if p.rate_source == RateSource::Fallback { chip(ui, "Fallback", pal().amber, pal().amber_soft); } else { ui.label(""); }
@@ -684,7 +689,7 @@ impl App {
         });
         card(ui, |ui| {
             heading(ui, icon::CALENDAR_PLUS, t!("补录某一天的汇率"));
-            ui.label(muted(t!("系统每天自动保存汇丰牌价。对启用前或抓取失败的日期，可按汇丰记录补录；当天仍在使用 Fallback 且未通过的申请会自动更新。")));
+            ui.label(muted(t!("系统会自动查询汇丰当天和过去的牌价。周日、假期或查询失败时，可按汇丰记录补录；当天仍在使用 Fallback 且未通过的申请会自动更新。")));
             ui.horizontal(|ui| {
                 ui.add(egui_extras::DatePickerButton::new(&mut self.rate_date).id_salt("rate").format("%Y-%m-%d").show_icon(false).highlight_weekends(false));
                 ComboBox::from_id_salt("rate_ccy").selected_text(self.rate_ccy.show()).show_ui(ui, |ui| {
@@ -801,6 +806,35 @@ impl App {
             }
             // 日期选择器是独立弹层，点它会被当成点在对话框外，所以只响应按钮和 Esc。
             if cancel || ctx.input(|i| i.key_pressed(Key::Escape)) { self.budget_edit = None; }
+        }
+        if let Some((a, c)) = self.rate_check.clone() {
+            // 内容已变就不再适用，让财务重新看一遍。
+            let p = self.list.iter().map(|x| &x.0).find(|p| p.id == a.id && p.version == a.version).cloned();
+            let (mut pick, mut cancel) = (None, p.is_none());
+            let r = Modal::new("rate".into()).frame(dialog()).show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(strong(t!("通过前请核对汇率"), 18.0));
+                notice(ui, &tr(&c.reason), pal().amber, pal().amber_soft);
+                let Some(p) = &p else { return };
+                ui.label(muted(format!("{} · {} {}", p.code().unwrap_or_default(), p.currency.display_code(), money(p.total()))));
+                for (i, o) in c.options.iter().enumerate() {
+                    let Some(rate) = o.rate else { continue };
+                    card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(strong(format!("HK$ {}", money(p.total_hkd(o.rate).unwrap_or_default())), 20.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let text = if i == 0 { t!("保留 {}", rate.normalize()) } else { t!("改用 {}", rate.normalize()) };
+                                if ui.button(text).clicked() { pick = Some(rate); }
+                            });
+                        });
+                        ui.label(muted(tr_record(&o.note)));
+                    });
+                }
+                ui.label(muted(t!("选定后立即通过。两个都不对时请取消，到“团队设定”补录或退回申请。")));
+                cancel |= ui.button(t!("取消")).clicked();
+            });
+            if let Some(rate) = pick { self.send(Cmd::ApproveAt(a, rate)); }
+            if pick.is_some() || cancel || r.should_close() { self.rate_check = None; }
         }
         if self.confirm_logout {
             let unsent = self.list.iter().filter(|x| x.1).count() + self.pending.len();

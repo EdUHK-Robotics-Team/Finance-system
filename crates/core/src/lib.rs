@@ -4,5 +4,7 @@ pub mod evidence;
 pub mod excel;
 pub mod fo_docx;
 pub mod model;
+pub mod rates;
 
 pub use model::*;
+pub use rates::{History, RateCheck};
