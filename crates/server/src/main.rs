@@ -8,7 +8,6 @@ mod limits;
 mod totp;
 
 use anyhow::{bail, Context, Result};
-use std::future::IntoFuture;
 use rusqlite::Connection;
 use std::{path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Instant};
 
@@ -64,7 +63,7 @@ pub struct App {
 
 const HELP: &str = "finance-server [serve]                      启动服务
 finance-server add-user 邮箱 姓名 [finance] [admin] [sysadmin]  添加队员
-finance-server admin-token 邮箱             生成管理控制台一次性口令
+finance-server make-sysadmin 邮箱           设为系统管理员（没有人能管理权限时）
 finance-server reset-2fa 邮箱               关闭某位管理员的两步验证（手机和恢复码都丢失时）
 finance-server client-token 邮箱            生成客户端会话（Google 不可用时应急）
 finance-server backup                       立即备份
@@ -95,19 +94,23 @@ fn main() -> Result<()> {
             println!("已添加 {} {}", u.abbr, u.email);
             Ok(())
         }
-        ["admin-token" | "client-token", email] => {
+        ["client-token", email] => {
             let id: i64 = c.query_row("SELECT id FROM users WHERE email=?1 AND disabled=0", [email], |r| r.get(0)).context("找不到该用户")?;
-            let scope = if a[0] == "admin-token" { "admin-once" } else { "client" };
-            let token = auth::new_session(&c, id, scope)?;
-            if scope == "admin-once" { c.execute("UPDATE sessions SET expires_at=unixepoch()+600 WHERE scope='admin-once' AND user_id=?1", [id])?; }
-            db::audit(&c, "命令行", &format!("为 {email} 生成 {}", a[0]))?;
+            let token = auth::new_session(&c, id)?;
+            db::audit(&c, "命令行", &format!("生成客户端登录：{email}"))?;
             println!("{token}");
+            Ok(())
+        }
+        ["make-sysadmin", email] => {
+            let id: i64 = c.query_row("SELECT id FROM users WHERE email=?1 AND disabled=0", [email], |r| r.get(0)).context("找不到该用户，或该用户已停用")?;
+            db::make_sysadmin(&c, id)?;
+            db::audit(&c, "命令行", &format!("设为系统管理员：{email}"))?;
+            println!("{email} 已是系统管理员，客户端下次同步后生效");
             Ok(())
         }
         ["reset-2fa", email] => {
             let id: i64 = c.query_row("SELECT id FROM users WHERE email=?1", [email], |r| r.get(0)).context("找不到该用户")?;
             totp::disable(&c, id)?;
-            c.execute("DELETE FROM sessions WHERE user_id=?1 AND scope IN ('admin','admin-2fa')", [id])?;
             db::audit(&c, "命令行", &format!("关闭 {email} 的两步验证"))?;
             println!("已关闭 {email} 的两步验证");
             Ok(())
@@ -143,23 +146,17 @@ fn serve(cfg: Config, c: Connection) -> Result<()> {
         if let Err(e) = fx::correct(&bg) { eprintln!("汇率更正失败: {e:#}"); }
         std::thread::sleep(std::time::Duration::from_secs(1800));
     });
-    let addr = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.into());
-    let (listen, admin_listen) = (addr("LISTEN", "127.0.0.1:8080"), addr("ADMIN_LISTEN", "127.0.0.1:8081"));
+    let listen = std::env::var("LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
     tokio::runtime::Builder::new_multi_thread().max_blocking_threads(48).enable_all().build()?.block_on(async move {
         let l1 = tokio::net::TcpListener::bind(&listen).await.with_context(|| listen.clone())?;
-        let l2 = tokio::net::TcpListener::bind(&admin_listen).await.with_context(|| admin_listen.clone())?;
-        println!("API http://{listen}  管理控制台 http://{admin_listen}");
-        let (tx, rx) = tokio::sync::watch::channel(false);
+        println!("API http://{listen}");
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
             let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
             tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
             let _ = tx.send(true);
         });
-        let stop = |mut rx: tokio::sync::watch::Receiver<bool>| async move { let _ = rx.wait_for(|v| *v).await; };
-        tokio::try_join!(
-            axum::serve(l1, api::router(app.clone())).with_graceful_shutdown(stop(rx.clone())).into_future(),
-            axum::serve(l2, admin::router(app)).with_graceful_shutdown(stop(rx)).into_future(),
-        )?;
+        axum::serve(l1, api::router(app)).with_graceful_shutdown(async move { let _ = rx.wait_for(|v| *v).await; }).await?;
         Ok(())
     })
 }

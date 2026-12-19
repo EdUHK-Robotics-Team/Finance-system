@@ -6,6 +6,8 @@ use std::{collections::HashMap, sync::{Mutex, MutexGuard}, time::{Duration, Inst
 use tokio::sync::Semaphore;
 
 const MINUTE: Duration = Duration::from_secs(60);
+/// 输入一次动态码后，管理操作可用多久。
+const UNLOCK: Duration = Duration::from_secs(600);
 const UPLOADS_PER_USER: u32 = 3;
 
 /// （种类，对象）→（时间窗起点，累计）
@@ -15,12 +17,14 @@ pub struct Limits {
     hits: Mutex<Hits>,
     uploading: Mutex<HashMap<i64, u32>>,
     uploads: Semaphore,
+    /// 已用动态码解锁的会话（令牌的哈希）和到期时间。
+    unlocked: Mutex<HashMap<String, Instant>>,
     /// 登录要等待 Google，单独限制，免得占满处理线程。
     pub logins: Semaphore,
 }
 
 impl Default for Limits {
-    fn default() -> Self { Limits { hits: Default::default(), uploading: Default::default(), uploads: Semaphore::new(8), logins: Semaphore::new(8) } }
+    fn default() -> Self { Limits { hits: Default::default(), uploading: Default::default(), uploads: Semaphore::new(8), unlocked: Default::default(), logins: Semaphore::new(8) } }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -43,6 +47,13 @@ impl Limits {
     pub fn second_factor(&self, user: i64) -> Result<()> {
         if self.add("2fa", &user.to_string(), 1, 10, MINUTE * 15) { Ok(()) } else { fail(StatusCode::TOO_MANY_REQUESTS, "验证次数过多，请 15 分钟后再试") }
     }
+    pub fn unlock(&self, key: String) {
+        let mut m = lock(&self.unlocked);
+        m.retain(|_, t| *t > Instant::now());
+        m.insert(key, Instant::now() + UNLOCK);
+    }
+    /// 还剩多少秒。
+    pub fn unlocked(&self, key: &str) -> u64 { lock(&self.unlocked).get(key).map_or(0, |t| t.saturating_duration_since(Instant::now()).as_secs()) }
     pub fn request(&self, user: i64) -> Result<()> {
         if self.add("request", &user.to_string(), 1, 1200, MINUTE) { Ok(()) } else { fail(StatusCode::TOO_MANY_REQUESTS, "操作过于频繁，请稍后再试") }
     }

@@ -229,11 +229,10 @@ impl App {
                 });
                 self.rates_cards(ui);
             }
-            if self.is_sysadmin() { self.members_card(ui); self.server_card(ui); }
+            if self.is_manager() { self.admin_cards(ui); }
             else { card(ui, |ui| {
                 heading(ui, icon::USERS_THREE, t!("成员与权限"));
-                ui.label(t!("添加成员、设定财务或管理员身份、修改姓名缩写，都在服务器的管理控制台进行。"));
-                ui.label(muted(if self.me.as_ref().is_some_and(|m| m.is_admin) { t!("控制台只能从服务器本机打开，步骤见项目文件 docs/部署与管理.md。") } else { t!("需要更改时，请联系管理员。") }));
+                ui.label(muted(t!("需要更改时，请联系管理员。")));
             }); }
         });
     }

@@ -18,9 +18,9 @@ FROM debian:trixie-slim
 RUN useradd --uid 10001 --no-create-home finance && mkdir -p /data /backups && chown finance /data /backups
 COPY --from=build /src/target/release/finance-server /usr/local/bin/finance-server
 USER finance
-ENV DATA_DIR=/data BACKUP_DIR=/backups LISTEN=0.0.0.0:8080 ADMIN_LISTEN=0.0.0.0:8081
+ENV DATA_DIR=/data BACKUP_DIR=/backups LISTEN=0.0.0.0:8080
 VOLUME ["/data", "/backups"]
-EXPOSE 8080 8081
+EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["finance-server", "healthcheck"]
 ENTRYPOINT ["finance-server"]
 CMD ["serve"]

@@ -5,7 +5,7 @@
 | 目录 | 内容 |
 | --- | --- |
 | `crates/core` | 两端共用的规则：编号、状态机、汇率折算、BOM 解析、凭证压缩、PDF / Excel / FO 表导出 |
-| `crates/server` | API、SQLite 数据库、Google 登录、汇率抓取、备份、管理控制台 |
+| `crates/server` | API、SQLite 数据库、Google 登录、汇率抓取、备份、管理接口 |
 | `crates/client` | 桌面客户端 |
 | `crates/secret` | 用系统钥匙串保存登录令牌；记住本机资料放在哪里 |
 | `crates/i18n`、`crates/i18n-macro` | 界面文字简转繁；改了界面文字后运行 `tools/update-s2hk.py`，漏了测试会报错 |

@@ -1,8 +1,8 @@
 //! 软件更新：检查 GitHub Releases、下载并核对安装包、交给系统安装。下载在自己的线程里，不耽误同步。
-use crate::{lang::{t, tr}, net::{Cmd, Msg}, store, theme::*, ui::{App, Page}};
+use crate::{lang::{t, tr}, net::Msg, store, theme::*, ui::{App, Page}};
 use anyhow::{ensure, Context as _, Result};
 use eframe::egui::*;
-use finance_core::{older_than, updates::{self, Asset, Release}, RoleChange, Roles};
+use finance_core::{older_than, updates::{self, Asset, Release}};
 use sha2::{Digest, Sha256};
 use std::{io::{Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::mpsc::Sender, time::{Duration, Instant}};
 
@@ -202,7 +202,7 @@ impl App {
         if self.update.open.is_none() {
             // 不打断正在填写、看引导或处理其他窗口的人。
             if matches!(self.page, Page::Detail(_)) || self.tour.is_some() || ctx.memory(|m| m.top_modal_layer().is_some()) { return; }
-            let server = self.update.server.clone().filter(|v| self.is_sysadmin() && *v != self.update.asked_server);
+            let server = self.update.server.clone().filter(|v| self.is_manager() && *v != self.update.asked_server);
             let client = match &self.update.state {
                 State::Available(f) if !self.prefs.auto_update || f.asset.is_none() || target().is_none() => Some(f.version.clone()),
                 State::Ready(f, _) => Some(f.version.clone()),
@@ -306,52 +306,6 @@ impl App {
         });
     }
 
-    /// 先在这里改好，再一次保存；两步验证的动态码只用输入一次。
-    pub fn members_card(&mut self, ui: &mut Ui) {
-        if self.members_asked.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) && self.role_edits.is_empty() {
-            self.members_asked = Some(Instant::now());
-            self.send(Cmd::Members);
-        }
-        card(ui, |ui| {
-            heading(ui, icon::USERS_THREE, t!("成员与权限"));
-            let Some(m) = self.members.clone() else { ui.label(muted(t!("正在读取…"))); return };
-            let mine = self.my_id();
-            Grid::new("members").num_columns(5).spacing(vec2(18.0, 8.0)).striped(true).show(ui, |ui| {
-                for h in [t!("姓名"), t!("邮箱"), t!("财务"), t!("管理员"), t!("系统管理员")] { ui.label(muted(h)); }
-                ui.end_row();
-                for x in m.list.iter().filter(|x| !x.disabled) {
-                    let was = x.user.roles();
-                    let mut now = self.role_edits.get(&x.user.id).map_or(was, |e| e.now);
-                    ui.label(format!("{}  ({})", x.user.name, x.user.abbr));
-                    ui.label(muted(&x.user.email));
-                    ui.checkbox(&mut now.finance, "");
-                    ui.checkbox(&mut now.admin, "");
-                    ui.add_enabled(x.user.id != mine, Checkbox::new(&mut now.sysadmin, "")).on_disabled_hover_text(t!("不能取消自己的系统管理员权限"));
-                    ui.end_row();
-                    if now == was { self.role_edits.remove(&x.user.id); } else { self.role_edits.insert(x.user.id, RoleChange { id: x.user.id, was, now }); }
-                }
-            });
-            ui.label(muted(t!("财务：审核和报账。管理员：打开服务器上的控制台。系统管理员：在这里改权限、看服务端版本。都不勾选就是普通队员。")));
-            if !self.role_edits.is_empty() {
-                let show = |r: Roles| if r == Roles::default() { t!("普通成员").to_string() } else { r.labels().into_iter().map(tr).collect::<Vec<_>>().join("、") };
-                let name = |id| m.list.iter().find(|x| x.user.id == id).map_or("", |x| x.user.name.as_str());
-                let mut lines: Vec<_> = self.role_edits.values().map(|e| format!("{}：{} → {}", name(e.id), show(e.was), show(e.now))).collect();
-                lines.sort();
-                notice(ui, &lines.join("\n"), pal().amber, pal().amber_soft);
-                ui.horizontal(|ui| {
-                    if m.needs_code { ui.add(TextEdit::singleline(&mut self.role_code).hint_text(t!("两步验证动态码")).desired_width(140.0).margin(vec2(10.0, 8.0))); }
-                    let ready = self.busy == 0 && (!m.needs_code || !self.role_code.trim().is_empty());
-                    if ui.add_enabled_ui(ready, |ui| primary(ui, t!("保存权限"))).inner.clicked() {
-                        let changes = self.role_edits.values().cloned().collect();
-                        let code = std::mem::take(&mut self.role_code);
-                        self.send(Cmd::SetRoles { changes, code });
-                    }
-                    if ui.button(t!("取消")).clicked() { self.role_edits.clear(); self.role_code.clear(); }
-                });
-            }
-            ui.label(muted(t!("添加、停用成员和修改姓名缩写，仍在服务器的管理控制台进行。")));
-        });
-    }
 }
 
 fn server_steps(ui: &mut Ui) {

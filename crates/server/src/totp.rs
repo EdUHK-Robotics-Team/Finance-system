@@ -1,4 +1,4 @@
-//! 管理控制台的两步验证：TOTP（RFC 6238）和一次性恢复码。
+//! 管理功能的两步验证：TOTP（RFC 6238）和一次性恢复码。
 //!
 //! 参数固定为 SHA-1、6 位、30 秒：Google、Microsoft 和 Apple 的验证器都支持这一组，其他参数有的会被忽略。
 use crate::{auth, db};
@@ -47,15 +47,6 @@ pub fn uri(email: &str, secret: &str) -> String {
     format!("otpauth://totp/{}:{}?secret={secret}&issuer={}&algorithm=SHA1&digits=6&period={PERIOD}", pct(ISSUER), pct(email), pct(ISSUER))
 }
 
-/// 二维码 SVG。固定白底黑码并留白边，深色页面上也能扫。
-pub fn qr_svg(text: &str) -> Result<String> {
-    let q = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).map_err(|_| anyhow::anyhow!("内容太长，无法生成二维码"))?;
-    let n = q.size();
-    let mut d = String::new();
-    for y in 0..n { for x in 0..n { if q.get_module(x, y) { d += &format!("M{},{}h1v1h-1z", x + 4, y + 4); } } }
-    Ok(format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {0} {0}" width="232" height="232" shape-rendering="crispEdges" role="img" aria-label="两步验证二维码"><rect width="{0}" height="{0}" fill="#fff"/><path d="{d}" fill="#000"/></svg>"##, n + 8))
-}
-
 pub fn enabled(c: &Connection, user: i64) -> Result<bool> {
     Ok(c.query_row("SELECT 1 FROM totp WHERE user_id=?1 AND enabled=1", [user], |_| Ok(())).optional()?.is_some())
 }
@@ -64,17 +55,12 @@ pub fn codes_left(c: &Connection, user: i64) -> Result<i64> {
 }
 
 /// 生成新密钥。验证过一次动态码之前不生效，免得没扫成功就把自己锁在外面。
-pub fn start(c: &Connection, user: i64) -> Result<()> {
+pub fn start(c: &Connection, user: i64) -> Result<String> {
     ensure!(!enabled(c, user)?, "两步验证已经开启");
     let secret = base32(&rand::random::<[u8; 20]>());
     c.execute("INSERT OR REPLACE INTO totp(user_id,secret,enabled,last_step,created_at) VALUES(?1,?2,0,0,?3)", params![user, secret, db::now_str()])?;
-    Ok(())
+    Ok(secret)
 }
-/// 已生成但还没确认的密钥。开启后不再显示密钥。
-pub fn pending(c: &Connection, user: i64) -> Result<Option<String>> {
-    Ok(c.query_row("SELECT secret FROM totp WHERE user_id=?1 AND enabled=0", [user], |r| r.get(0)).optional()?)
-}
-
 /// 前后各容许一个周期的时钟误差；同一个码只能用一次。
 fn check_code(c: &Connection, user: i64, code: &str, now: i64) -> Result<bool> {
     let Some((secret, last)) = c.query_row("SELECT secret,last_step FROM totp WHERE user_id=?1", [user], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).optional()? else { return Ok(false) };
@@ -125,7 +111,7 @@ pub fn disable(c: &Connection, user: i64) -> Result<()> {
 
 /// 下载用的文本。用 CRLF，Windows 记事本也能正常换行。
 pub fn recovery_txt(email: &str, codes: &[String]) -> String {
-    format!("{ISSUER} 管理控制台 恢复码\n账号：{email}\n生成时间：{}\n\n{}\n\n- 手机不在身边时，用其中一个代替动态码登录。每个只能用一次。\n- 重新生成后，这份会全部作废。\n- 请放在安全的地方，不要和密码放在一起，也不要发给别人。\n", db::now_str(), codes.join("\n")).replace('\n', "\r\n")
+    format!("{ISSUER} 管理功能 恢复码\n账号：{email}\n生成时间：{}\n\n{}\n\n- 手机不在身边时，用其中一个代替动态码。每个只能用一次。\n- 重新生成后，这份会全部作废。\n- 请放在安全的地方，不要和密码放在一起，也不要发给别人。\n", db::now_str(), codes.join("\n")).replace('\n', "\r\n")
 }
 
 #[cfg(test)]
@@ -151,13 +137,12 @@ mod tests {
         let c = db::open_and_upgrade(&d.join("t.db"), &d).unwrap();
         let u = db::add_user(&c, "a@x.hk", "Ann", "", false, true).unwrap().id;
         let now = 1_800_000_000;
-        start(&c, u).unwrap();
-        let key = unbase32(&pending(&c, u).unwrap().unwrap());
+        let key = unbase32(&start(&c, u).unwrap());
         let code = |shift: i64| code_at(&key, now / 30 + shift);
         assert!(!enabled(&c, u).unwrap() && verify(&c, u, &code(0), now).unwrap().is_none(), "确认之前不生效");
         assert!(enable(&c, u, &code(-5), now).is_err(), "过期的码");
         let codes = enable(&c, u, &code(-1), now).unwrap();
-        assert!(enabled(&c, u).unwrap() && pending(&c, u).unwrap().is_none() && start(&c, u).is_err());
+        assert!(enabled(&c, u).unwrap() && start(&c, u).is_err());
         assert!(verify(&c, u, &code(-1), now).unwrap().is_none(), "同一个码不能再用");
         let spaced = format!("{} {}", &code(0)[..3], &code(0)[3..]);
         assert_eq!(verify(&c, u, &spaced, now).unwrap(), Some(Used::Code));

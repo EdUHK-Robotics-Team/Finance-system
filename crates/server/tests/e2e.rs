@@ -27,7 +27,7 @@ fn test_emails() -> [String; 3] {
     }
 }
 
-struct Server { child: Child, api: String, admin: String, dir: PathBuf, fx_up: Arc<Mutex<bool>>, fx_url: String }
+struct Server { child: Child, api: String, dir: PathBuf, fx_up: Arc<Mutex<bool>>, fx_url: String }
 impl Drop for Server { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
 
 fn fake_hsbc(up: Arc<Mutex<bool>>) -> String {
@@ -64,10 +64,9 @@ fn run(dir: &Path, args: &[&str]) -> String {
 
 fn start(dir: PathBuf, fx_up: Arc<Mutex<bool>>, fx_url: String) -> Server { start_with(dir, fx_up, fx_url, &[]) }
 fn start_with(dir: PathBuf, fx_up: Arc<Mutex<bool>>, fx_url: String, env: &[(&str, &str)]) -> Server {
-    let port = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let (a, b) = (port(), port());
-    let child = cmd(&dir, &fx_url).envs(env.iter().copied()).env("LISTEN", &a).env("ADMIN_LISTEN", &b).stdout(Stdio::null()).spawn().unwrap();
-    let s = Server { child, api: format!("http://{a}"), admin: format!("http://{b}"), dir, fx_up, fx_url };
+    let a = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let child = cmd(&dir, &fx_url).envs(env.iter().copied()).env("LISTEN", &a).stdout(Stdio::null()).spawn().unwrap();
+    let s = Server { child, api: format!("http://{a}"), dir, fx_up, fx_url };
     for _ in 0..100 {
         if ureq::get(&format!("{}/healthz", s.api)).call().is_ok() { return s; }
         std::thread::sleep(Duration::from_millis(50));
@@ -80,6 +79,29 @@ fn req(s: &Server, token: &str, method: &str, path: &str, body: Option<Value>) -
     let r = match body { Some(b) => r.send_json(b), None => r.call() };
     let r = match r { Ok(r) | Err(ureq::Error::Status(_, r)) => r, Err(e) => panic!("{e}") };
     (r.status(), r.into_json().unwrap_or(Value::Null))
+}
+fn admin(s: &Server, t: &str, op: AdminOp) -> (u16, Value) { req(s, t, "POST", "/api/admin", Some(json!(op))) }
+fn info(s: &Server, t: &str) -> AdminInfo { serde_json::from_value(req(s, t, "GET", "/api/admin", None).1).unwrap() }
+fn two(s: &Server, t: &str, op: TwoFactorOp) -> (u16, Value) { req(s, t, "POST", "/api/2fa", Some(json!(op))) }
+/// 开启两步验证并解锁管理功能。返回密钥、用过的周期和恢复码。
+fn enable(s: &Server, t: &str) -> (String, i64, Vec<String>) {
+    let (c, v) = two(s, t, TwoFactorOp::Start);
+    assert_eq!(c, 200, "{v}");
+    let secret = v["secret"].as_str().unwrap().to_string();
+    assert!(v["uri"].as_str().unwrap().contains(&format!("secret={secret}&")));
+    // 靠近周期边界时，计算和提交可能落在相邻周期，服务端前后各容许一个
+    let step = chrono::Utc::now().timestamp() / 30;
+    let (c, v) = two(s, t, TwoFactorOp::Enable { code: phone(&secret, step) });
+    assert_eq!(c, 200, "{v}");
+    let r: TwoFactorReply = serde_json::from_value(v).unwrap();
+    assert!(r.codes.len() == 10 && r.text.contains(&r.codes[9]));
+    (secret, step, r.codes)
+}
+fn edit(s: &Server, t: &str, email: &str, change: impl FnOnce(&mut MemberEdit)) -> (u16, Value) {
+    let m = info(s, t).members.into_iter().find(|m| m.user.email == email).unwrap();
+    let mut now = m.edit();
+    change(&mut now);
+    admin(s, t, AdminOp::SaveMember { id: m.user.id, was: m.edit(), now })
 }
 fn pay(v: Value) -> Payment { serde_json::from_value(v).unwrap() }
 fn act(s: &Server, t: &str, p: &Payment, a: Action, note: &str) -> (u16, Value) {
@@ -111,7 +133,6 @@ fn jpg(n: u8) -> Vec<u8> {
 }
 
 #[test]
-#[allow(clippy::result_large_err)]
 fn full_workflow() {
     let [steven_email, testing_email, team_email] = test_emails();
     let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
@@ -314,40 +335,43 @@ fn full_workflow() {
     assert_eq!(done.status, Status::Approved);
     assert_eq!(act(&s, &fin, &new, Action::MarkPaid, "").0, 409);
 
-    // 管理控制台
-    let jar = run(&s.dir, &["admin-token", ADMIN]);
-    let agent = ureq::AgentBuilder::new().redirects(0).build();
-    let login = |origin: &str, tok: &str| agent.post(&format!("{}/login", s.admin)).set("Origin", origin).send_form(&[("token", tok)]);
-    assert_eq!(login("http://evil.example", &jar).unwrap_err().into_response().unwrap().status(), 403);
-    let r = login(&s.admin, &jar).unwrap();
-    let cookie = r.header("set-cookie").unwrap().split(';').next().unwrap().to_string();
-    assert!(login(&s.admin, &jar).is_err(), "口令只能用一次");
-    let home = agent.get(&format!("{}/", s.admin)).call().unwrap().into_string().unwrap();
-    assert!(!home.contains(&steven_email));
-    let home = agent.get(&format!("{}/", s.admin)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
-    assert!(home.contains(&steven_email));
-    let r = agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(&[("do", "import"), ("csv", "new@example.edu,Stella Zhou\n")]).unwrap();
-    assert_eq!(r.status(), 303);
-    assert!(agent.get(&format!("{}/", s.admin)).set("Cookie", &cookie).call().unwrap().into_string().unwrap().contains("value=\"STZ\""));
+    // 管理功能
+    let adm = run(&s.dir, &["client-token", ADMIN]);
+    assert_eq!(req(&s, &fin, "GET", "/api/admin", None).0, 403);
+    enable(&s, &adm);
+    assert_eq!(admin(&s, &adm, AdminOp::AddMembers { lines: "new@example.edu,Stella Zhou\n\n".into() }).0, 200);
+    let new = info(&s, &adm).members.into_iter().find(|m| m.user.email == "new@example.edu").unwrap();
+    assert!(new.user.abbr == "SZH" && new.user.roles() == Roles::default() && !new.bound);
+    // 一行有错，整批都不添加，并说明是哪一行
+    let (c, v) = admin(&s, &adm, AdminOp::AddMembers { lines: "ok@example.edu,Ok Person\nnew@example.edu,Again".into() });
+    assert!(c == 422 && v["error"].as_str().unwrap().contains("已存在"), "{v}");
+    assert_eq!(admin(&s, &adm, AdminOp::AddMembers { lines: "x@example.edu,X Y,XY,finance".into() }).0, 422);
+    assert!(info(&s, &adm).members.iter().all(|m| m.user.email != "ok@example.edu"));
     // 改缩写：已有编号一起改用新缩写，序号不变
-    let (id, old) = (sync(&ste, 0).me.id.to_string(), done.code().unwrap());
-    assert_eq!(agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(&[("do", "save"), ("id", &id), ("name", "Steven Zhang"), ("abbr", "SZG")]).unwrap().status(), 303);
+    let old = done.code().unwrap();
+    assert_eq!(edit(&s, &adm, &steven_email, |m| m.abbr = "SZH".into()).0, 422, "缩写重复");
+    assert_eq!(edit(&s, &adm, &steven_email, |m| m.abbr = "szg".into()).0, 200);
     let r = sync(&ste, done.rev);
     assert_eq!(r.payments.iter().find(|p| p.id == done.id).unwrap().code().unwrap(), old.replace("-STZ-", "-SZG-"));
 
-    // 领域：添加、改名、停用；重名和空名称不生效
-    let form = |f: &[(&str, &str)]| assert_eq!(agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(f).unwrap().status(), 303);
-    form(&[("do", "add-category"), ("name", "比赛 <差旅>")]);
-    form(&[("do", "add-category"), ("name", "日常材料")]);
-    form(&[("do", "add-category"), ("name", " ")]);
-    form(&[("do", "category"), ("id", "mech"), ("name", "机械"), ("archived", "on")]);
-    form(&[("do", "category"), ("id", "elec"), ("name", "日常材料")]);
+    // 领域：添加、改名、停用；重名、空名称和过期的内容不生效
+    let add = |n: &str| admin(&s, &adm, AdminOp::AddCategory { name: n.into() }).0;
+    assert_eq!((add("比赛 <差旅>"), add("日常材料"), add(" ")), (200, 422, 422));
+    let cat = |id: &str| sync(&ste, 0).categories.into_iter().find(|k| k.id == id).unwrap();
+    let mech = cat("mech");
+    let now = Category { name: "机械".into(), archived: true, ..mech.clone() };
+    assert_eq!(admin(&s, &adm, AdminOp::SaveCategory { was: mech.clone(), now: now.clone() }).0, 200);
+    assert_eq!(admin(&s, &adm, AdminOp::SaveCategory { was: mech, now }).0, 409);
+    assert_eq!(admin(&s, &adm, AdminOp::SaveCategory { was: cat("elec"), now: Category { name: "日常材料".into(), ..cat("elec") } }).0, 422);
     let cats: Vec<_> = sync(&ste, 0).categories.into_iter().map(|c| (c.name, c.archived)).collect();
     assert_eq!(cats, [("机械".into(), true), ("Elec & Software 相关".into(), false), ("日常材料".into(), false), ("比赛 <差旅>".to_string(), false)]);
-    let home = agent.get(&format!("{}/", s.admin)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
-    assert!(home.contains("比赛 &lt;差旅&gt;") && !home.contains("<差旅>"));
+    assert_eq!((admin(&s, &adm, AdminOp::Backup).0, info(&s, &adm).backup.ok), (200, true));
     let mut zip = vec![];
-    agent.post(&format!("{}/export", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).call().unwrap().into_reader().read_to_end(&mut zip).unwrap();
+    let r = ureq::post(&format!("{}/api/admin/export", s.api)).set("Authorization", &format!("Bearer {adm}")).call().unwrap();
+    let len: usize = r.header("content-length").unwrap().parse().unwrap();
+    r.into_reader().read_to_end(&mut zip).unwrap();
+    assert_eq!(zip.len(), len);
+    assert!(std::fs::read_dir(s.dir.join("data")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with("export-")), "服务器上不留下导出文件");
     let file = s.dir.join("export.zip");
     std::fs::write(&file, zip).unwrap();
 
@@ -389,72 +413,52 @@ fn phone(secret: &str, step: i64) -> String {
     format!("{:06}", (u32::from_be_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]]) & 0x7fff_ffff) % 1_000_000)
 }
 
+/// 没开两步验证或没解锁时只能看不能改；密钥和恢复码只出现一次。
 #[test]
-#[allow(clippy::result_large_err)]
-fn console_two_step_login() {
+fn management_needs_two_step_codes() {
     let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
-    let fx = fake_hsbc(Arc::new(Mutex::new(true)));
+    let up = Arc::new(Mutex::new(true));
     run(&dir, &["add-user", ADMIN, "Test Admin", "admin"]);
-    let s = start(dir.clone(), Arc::new(Mutex::new(true)), fx);
-    let agent = ureq::AgentBuilder::new().redirects(0).build();
-    // 返回（状态码，跳转地址，cookie，正文）
-    let go = |method: &str, path: &str, cookie: &str, form: &[(&str, &str)]| -> (u16, String, String, String) {
-        let r = agent.request(method, &format!("{}{path}", s.admin)).set("Origin", &s.admin).set("Cookie", cookie);
-        let r = match if method == "GET" { r.call() } else { r.send_form(form) } { Ok(r) | Err(ureq::Error::Status(_, r)) => r, Err(e) => panic!("{e}") };
-        let h = |n: &str| r.header(n).unwrap_or("").split(';').next().unwrap().to_string();
-        (r.status(), h("location"), h("set-cookie"), r.into_string().unwrap())
-    };
-    let first = || go("POST", "/login", "", &[("token", &run(&dir, &["admin-token", ADMIN]))]);
+    run(&dir, &["add-user", "a@example.edu", "Ann Lee"]);
+    let login = || run(&dir, &["client-token", ADMIN]);
+    let (one, other, ann) = (login(), login(), run(&dir, &["client-token", "a@example.edu"]));
+    let s = start(dir.clone(), up.clone(), fake_hsbc(up));
+    let export = |t: &str| req(&s, t, "POST", "/api/admin/export", None).0;
+    let backup = |t: &str| admin(&s, t, AdminOp::Backup).0;
+    let unlock = |t: &str, code: &str| req(&s, t, "POST", "/api/admin/unlock", Some(json!(CodeRequest { code: code.into() }))).0;
+    assert!(!info(&s, &one).two_factor);
+    assert_eq!((backup(&one), export(&one), unlock(&one, "000000")), (403, 403, 403));
+    assert_eq!((two(&s, &ann, TwoFactorOp::Start).0, unlock(&ann, "1"), export(&ann), export("")), (403, 403, 403, 401));
 
-    let (_, to, admin, _) = first();
-    let (_, _, other, _) = first();
-    assert_eq!(to, "/", "没开启时直接进入");
-    assert_eq!(go("GET", "/2fa/setup", "", &[]).0, 401);
-    assert_eq!(go("POST", "/2fa/do", &admin, &[("do", "start")]).1, "/2fa/setup");
-    let html = go("GET", "/2fa/setup", &admin, &[]).3;
-    assert!(html.contains("<svg") && html.contains("otpauth://totp/"));
-    let secret = html.split("secret=").nth(1).unwrap()[..32].to_string();
-    assert!(go("POST", "/2fa/do", &admin, &[("do", "enable"), ("code", "12345")]).1.starts_with("/2fa/setup?msg="));
-    assert_eq!(first().1, "/", "没确认之前不能把人锁在外面");
-    // 靠近周期边界时，计算和提交可能落在相邻周期，服务端前后各容许一个
-    let step = chrono::Utc::now().timestamp() / 30;
-    let (c, _, _, html) = go("POST", "/2fa/do", &admin, &[("do", "enable"), ("code", &phone(&secret, step))]);
-    assert_eq!(c, 200);
-    assert!(html.contains("download=\"finance-recovery-codes.txt\""));
-    let codes: Vec<String> = html.split("line-height:1.8\">").nth(1).unwrap().split("</pre>").next().unwrap().lines().map(Into::into).collect();
-    assert_eq!(codes.len(), 10);
-    assert_eq!(go("GET", "/2fa/setup", &admin, &[]).1, "/", "开启后不再显示密钥");
-    assert!(go("GET", "/", &admin, &[]).3.contains(ADMIN));
-    assert!(!go("GET", "/", &other, &[]).3.contains(ADMIN), "其他会话要退出");
+    assert_eq!(two(&s, &one, TwoFactorOp::Start).0, 200);
+    assert_eq!(two(&s, &one, TwoFactorOp::Enable { code: "12345".into() }).0, 422);
+    assert!(!info(&s, &one).two_factor, "没确认之前不生效");
+    let (secret, step, codes) = enable(&s, &one);
+    assert_eq!(two(&s, &one, TwoFactorOp::Start).0, 422, "开启后不能再取得密钥");
+    assert_eq!(req(&s, &other, "GET", "/api/sync", None).0, 401, "其他会话要退出");
+    assert_eq!((backup(&one), info(&s, &one).unlocked > 500), (200, true));
 
-    // 只过第一步进不去
-    let (_, to, half, _) = first();
-    assert_eq!(to, "/2fa");
-    let stolen = half.replace("admin2fa=", "admin=");
-    for c in [&half, &stolen] { assert!(!go("GET", "/", c, &[]).3.contains(ADMIN)); }
-    assert_eq!(go("POST", "/export", &stolen, &[]).0, 401);
-    assert!(go("POST", "/2fa", &half, &[("code", &phone(&secret, step))]).1.starts_with("/2fa?msg="), "用过的动态码");
-    let (_, to, admin, _) = go("POST", "/2fa", &half, &[("code", &phone(&secret, step + 1))]);
-    assert_eq!(to, "/");
-    assert!(go("GET", "/", &admin, &[]).3.contains(ADMIN));
-    assert_eq!(go("POST", "/2fa", &half, &[("code", &codes[0])]).1, "/", "第一步的凭据只能用一次");
-    assert!(go("GET", "/", &admin, &[]).3.contains("剩余 <span class=ok>10</span>"));
-
-    // 恢复码
-    let half = first().2;
-    assert!(go("POST", "/2fa", &half, &[("code", &codes[0])]).2.starts_with("admin="));
-    let half = first().2;
-    assert!(go("POST", "/2fa", &half, &[("code", &codes[0])]).1.starts_with("/2fa?msg="), "恢复码只能用一次");
-    // 关闭要再核对
-    assert!(go("POST", "/2fa/do", &admin, &[("do", "off"), ("code", "")]).1.contains("msg="));
-    assert_eq!(first().1, "/2fa");
+    // 解锁只对那一台电脑有效；用过的动态码不行
+    let two_ = login();
+    assert_eq!((info(&s, &two_).unlocked, backup(&two_), export(&two_)), (0, 422, 422));
+    assert_eq!(unlock(&two_, &phone(&secret, step)), 422, "用过的动态码");
+    assert_eq!((unlock(&two_, &phone(&secret, step + 1)), export(&two_)), (200, 200));
+    let three = login();
+    assert_eq!((unlock(&three, &codes[0]), info(&s, &three).codes_left), (200, 9));
+    let four = login();
+    assert_eq!(unlock(&four, &codes[0]), 422, "恢复码只能用一次");
+    // 已解锁时，换恢复码和关闭仍要再核对
+    assert_eq!(two(&s, &three, TwoFactorOp::Disable { code: String::new() }).0, 422);
+    let (c, v) = two(&s, &three, TwoFactorOp::NewCodes { code: codes[1].clone() });
+    let fresh: TwoFactorReply = serde_json::from_value(v).unwrap();
+    assert_eq!((c, fresh.codes.len(), unlock(&four, &codes[2])), (200, 10, 422));
     // 连续猜测会被拦下，连正确的恢复码也要等
-    for _ in 0..10 { go("POST", "/2fa", &half, &[("code", "000000")]); }
-    assert!(go("POST", "/2fa", &half, &[("code", &codes[1])]).2.is_empty());
+    for _ in 0..10 { unlock(&four, "000000"); }
+    assert_eq!(unlock(&four, &fresh.codes[0]), 429);
 
-    // 手机和恢复码都丢了：在服务器上关闭
+    // 手机和恢复码都丢了：在服务器上关闭，已解锁的也立即失效
     run(&dir, &["reset-2fa", ADMIN]);
-    assert_eq!(first().1, "/");
+    assert_eq!((info(&s, &one).two_factor, backup(&one)), (false, 403));
     drop(s);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -479,20 +483,14 @@ fn disabled_logins_stay_dead_and_cards_are_trimmed() {
     p.pay_method = PayMethod::AlipayHk;
     let second = pay(req(&s, &testing, "PUT", &path, Some(json!(p))).1).card_no;
 
-    let tok = run(&dir, &["admin-token", ADMIN]);
-    let agent = ureq::AgentBuilder::new().redirects(0).build();
-    let r = agent.post(&format!("{}/login", s.admin)).set("Origin", &s.admin).send_form(&[("token", &tok)]).unwrap();
-    let cookie = r.header("set-cookie").unwrap().split(';').next().unwrap().to_string();
-    let id = p.owner_id.to_string();
-    let save = |extra: &[(&str, &str)]| {
-        let form: Vec<_> = [("do", "save"), ("id", id.as_str()), ("name", "Testing Acc"), ("abbr", "TES")].into_iter().chain(extra.iter().copied()).collect();
-        assert_eq!(agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(&form).unwrap().status(), 303);
-    };
-    save(&[("finance", "on")]);
-    assert_eq!(req(&s, &testing, "GET", "/api/sync", None).0, 200, "改权限不影响登录");
-    save(&[("disabled", "on")]);
+    let adm = run(&dir, &["client-token", ADMIN]);
+    enable(&s, &adm);
+    let disabled = |on: bool| assert_eq!(edit(&s, &adm, &testing_email, |m| m.disabled = on).0, 200);
+    assert_eq!(edit(&s, &adm, &testing_email, |m| m.name = "Testing Account".into()).0, 200);
+    assert_eq!(req(&s, &testing, "GET", "/api/sync", None).0, 200, "改资料不影响登录");
+    disabled(true);
     assert_eq!(req(&s, &testing, "GET", "/api/sync", None).0, 401);
-    save(&[]);
+    disabled(false);
     let revived = req(&s, &testing, "GET", "/api/sync", None).0;
     assert_eq!((first.as_str(), second.as_str(), revived), ("3456", "", 401));
     drop(s);
@@ -555,31 +553,14 @@ fn restores_backup_from_older_version() {
 }
 
 #[test]
-#[allow(clippy::result_large_err)]
 fn abuse_and_failures_are_contained() {
     let [steven_email, _, _] = test_emails();
     let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
     let up = Arc::new(Mutex::new(true));
     let fx = fake_hsbc(up.clone());
     run(&dir, &["add-user", &steven_email, "Steven Zhang"]);
-    run(&dir, &["add-user", ADMIN, "Test Admin", "admin"]);
     let ste = run(&dir, &["client-token", &steven_email]);
     let s = start_with(dir.clone(), up, fx, &[("USER_QUOTA_MB", "1")]);
-
-    // 一次性口令：并发提交也只有一个成功
-    for _ in 0..4 {
-        let tok = run(&dir, &["admin-token", ADMIN]);
-        let gate = std::sync::Barrier::new(5);
-        let won: usize = std::thread::scope(|sc| {
-            let h: Vec<_> = (0..5).map(|_| sc.spawn(|| {
-                let agent = ureq::AgentBuilder::new().redirects(0).build();
-                gate.wait();
-                agent.post(&format!("{}/login", s.admin)).set("Origin", &s.admin).send_form(&[("token", &tok)]).is_ok_and(|r| r.status() == 303) as usize
-            })).collect();
-            h.into_iter().map(|x| x.join().unwrap()).sum()
-        });
-        assert_eq!(won, 1);
-    }
 
     // 未登录者的图片在接收内容前就被拒绝；配额用完后拒绝但不影响其他功能
     let d = draft(Kind::Reimburse);
@@ -621,7 +602,6 @@ fn repeated_backup_failures_reach_finance_and_admins() {
     run(&dir, &["add-user", "f@example.edu", "Fin Wong", "finance"]);
     run(&dir, &["add-user", ADMIN, "Test Admin", "admin"]);
     let [ann, fin, adm] = ["a@example.edu", "f@example.edu", ADMIN].map(|e| run(&dir, &["client-token", e]));
-    let once = run(&dir, &["admin-token", ADMIN]);
     let up = Arc::new(Mutex::new(true));
     let fx = fake_hsbc(up.clone());
     let s = start_with(dir.clone(), up, fx, &[("BACKUP_RETRY_SECONDS", "4")]);
@@ -630,11 +610,7 @@ fn repeated_backup_failures_reach_finance_and_admins() {
         for _ in 0..300 { if ok() { return; } std::thread::sleep(Duration::from_millis(100)); }
         panic!("等不到：{what}");
     };
-    let agent = ureq::AgentBuilder::new().redirects(0).build();
-    let r = agent.post(&format!("{}/login", s.admin)).set("Origin", &s.admin).send_form(&[("token", &once)]).unwrap();
-    let cookie = r.header("set-cookie").unwrap().split(';').next().unwrap().to_string();
-    let home = || agent.get(&format!("{}/", s.admin)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
-    until("第一次备份", &|| home().contains("正常</span> 最近"));
+    until("第一次备份", &|| info(&s, &adm).backup.ok);
     assert_eq!(alert(&fin), None);
 
     // 备份盘不见了：先失败一次，再失败才提醒
@@ -643,7 +619,7 @@ fn repeated_backup_failures_reach_finance_and_admins() {
     std::fs::write(&b, "").unwrap();
     let d = draft(Kind::Reimburse);
     assert_eq!(req(&s, &ann, "PUT", &format!("/api/payments/{}", d.id), Some(json!(d))).0, 200);
-    until("控制台显示失败", &|| home().contains("备份失败："));
+    until("运行状态显示失败", &|| info(&s, &adm).backup.text.contains("备份失败："));
     assert_eq!(alert(&fin), None, "失败一次不打扰");
     until("连续失败后提醒", &|| alert(&fin).is_some());
     let text = alert(&fin).unwrap();
@@ -728,51 +704,60 @@ fn past_rates_are_verified_before_approval() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// 系统管理员在客户端改权限；其他人（包括管理员）不行。
+/// 只有系统管理员能改身份，管理员也不能用别的办法绕过。
 #[test]
-fn sysadmin_changes_roles_from_the_client() {
+fn only_sysadmins_change_roles() {
     let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
-    run(&dir, &["add-user", "s@example.edu", "Sys Chan", "sysadmin"]);
+    run(&dir, &["add-user", "s@example.edu", "Sys Chan"]);
     run(&dir, &["add-user", "a@example.edu", "Ann Lee"]);
     run(&dir, &["add-user", ADMIN, "Test Admin", "admin"]);
     let [sys, ann, adm] = ["s@example.edu", "a@example.edu", ADMIN].map(|e| run(&dir, &["client-token", e]));
     let up = Arc::new(Mutex::new(true));
     let s = start(dir.clone(), up.clone(), fake_hsbc(up));
-    let set = |t: &str, changes: Vec<RoleChange>, code: &str| req(&s, t, "PUT", "/api/members", Some(json!(SetRoles { changes, code: code.into() })));
     let me = |t: &str| -> SyncResponse { serde_json::from_value(req(&s, t, "GET", "/api/sync", None).1).unwrap() };
     assert_eq!(me(&ann).server_version, env!("CARGO_PKG_VERSION"));
+    // 应急命令，运行中的服务立即生效
+    run(&dir, &["make-sysadmin", "s@example.edu"]);
+    assert!(me(&sys).me.is_sysadmin);
     let (none, fin) = (Roles::default(), Roles { finance: true, ..Default::default() });
     let (sid, aid) = (me(&sys).me.id, me(&ann).me.id);
+    let set = |t: &str, changes: Vec<RoleChange>| admin(&s, t, AdminOp::SetRoles { changes }).0;
     let up_ann = || vec![RoleChange { id: aid, was: none, now: fin }];
-    for t in [&ann, &adm] {
-        assert_eq!(req(&s, t, "GET", "/api/members", None).0, 403);
-        assert_eq!(set(t, up_ann(), "").0, 403);
-    }
-    let m: Members = serde_json::from_value(req(&s, &sys, "GET", "/api/members", None).1).unwrap();
-    assert!(m.list.len() == 3 && !m.needs_code);
+    assert_eq!(set(&sys, up_ann()), 403, "没开两步验证");
+    let (secret, step, _) = enable(&s, &sys);
+    enable(&s, &adm);
 
-    assert_eq!(set(&sys, up_ann(), "").0, 200);
+    for t in [&ann, &adm] { assert_eq!(set(t, up_ann()), 403); }
+    let sys_mail = "s@example.edu";
+    assert_eq!(edit(&s, &adm, sys_mail, |m| m.disabled = true).0, 403);
+    assert_eq!(admin(&s, &adm, AdminOp::ResetLogin { id: sid }).0, 403);
+    assert_eq!(edit(&s, &adm, ADMIN, |m| m.disabled = true).0, 422, "不能停用自己");
+    assert_eq!(edit(&s, &sys, sys_mail, |m| m.disabled = true).0, 422);
+    assert!(me(&sys).me.is_sysadmin);
+
+    assert_eq!(set(&sys, up_ann()), 200);
     assert!(me(&ann).me.is_finance);
-    assert_eq!(set(&sys, up_ann(), "").0, 409, "看到的是旧权限");
+    assert_eq!(set(&sys, up_ann()), 409, "看到的是旧权限");
     let own = Roles { sysadmin: true, ..Default::default() };
     // 一批里有一项不行，整批都不生效
-    assert_eq!(set(&sys, vec![RoleChange { id: aid, was: fin, now: none }, RoleChange { id: sid, was: own, now: none }], "").0, 422);
+    assert_eq!(set(&sys, vec![RoleChange { id: aid, was: fin, now: none }, RoleChange { id: sid, was: own, now: none }]), 422);
     assert!(me(&ann).me.is_finance && me(&sys).me.is_sysadmin);
 
-    // 开启两步验证后必须带动态码（密钥用 RFC 6238 的测试值）
-    let db = rusqlite::Connection::open(dir.join("data/finance.db")).unwrap();
-    db.busy_timeout(Duration::from_secs(5)).unwrap();
-    db.execute("INSERT INTO totp(user_id,secret,enabled,last_step,created_at) VALUES(?1,'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',1,0,'')", [sid]).unwrap();
-    let hash: String = { use sha2::Digest; sha2::Sha256::digest("AAAAABBBBB").iter().map(|b| format!("{b:02x}")).collect() };
-    db.execute("INSERT INTO recovery_codes VALUES(?1,?2)", rusqlite::params![sid, hash]).unwrap();
-    let down = || vec![RoleChange { id: aid, was: fin, now: none }];
-    assert_eq!(set(&sys, down(), "").0, 422);
-    assert_eq!(set(&sys, down(), "ZZZZZ-ZZZZZ").0, 422);
-    assert!(me(&ann).me.is_finance);
-    assert_eq!(set(&sys, down(), "AAAAA-BBBBB").0, 200);
+    // 0.3.0-rc.5 的客户端仍能改身份，同样要动态码
+    let old = run(&dir, &["client-token", sys_mail]);
+    let legacy = |code: &str| req(&s, &old, "PUT", "/api/members", Some(json!(SetRoles { changes: vec![RoleChange { id: aid, was: fin, now: none }], code: code.into() }))).0;
+    let m: Members = serde_json::from_value(req(&s, &old, "GET", "/api/members", None).1).unwrap();
+    assert!(m.list.len() == 3 && m.needs_code);
+    assert_eq!(req(&s, &adm, "GET", "/api/members", None).0, 403);
+    assert_eq!((legacy(""), legacy("ZZZZZ-ZZZZZ"), legacy(&phone(&secret, step + 1))), (422, 422, 200));
     assert!(!me(&ann).me.is_finance);
-    let log: i64 = db.query_row("SELECT count(*) FROM audit WHERE actor='s@example.edu' AND text LIKE '在客户端修改 a@example.edu 的权限%'", [], |r| r.get(0)).unwrap();
-    assert_eq!(log, 2);
-    drop((db, s));
+    assert_eq!(info(&s, &sys).audit.iter().filter(|e| e.actor == sys_mail && e.text.starts_with("修改权限：a@example.edu ")).count(), 2);
+
+    // 重置登录后要重新登录；停用的成员不能改身份
+    assert_eq!(admin(&s, &adm, AdminOp::ResetLogin { id: aid }).0, 200);
+    assert_eq!(req(&s, &ann, "GET", "/api/sync", None).0, 401);
+    assert_eq!(edit(&s, &adm, "a@example.edu", |m| m.disabled = true).0, 200);
+    assert_eq!(set(&sys, up_ann()), 422);
+    drop(s);
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -1,4 +1,4 @@
-use crate::{auth, backup, db, fx, limits, totp, App};
+use crate::{admin, auth, backup, db, fx, limits, App};
 use anyhow::{Context, Result};
 use axum::{
     body::Bytes,
@@ -39,7 +39,7 @@ impl IntoResponse for Err500 {
 }
 pub type Res<T> = Result<T, Err500>;
 pub fn fail<T>(code: StatusCode, msg: impl Into<String>) -> Result<T> { Err(Fail(code, msg.into()).into()) }
-fn bad<T>(msg: impl Into<String>) -> Result<T> { fail(StatusCode::UNPROCESSABLE_ENTITY, msg) }
+pub fn bad<T>(msg: impl Into<String>) -> Result<T> { fail(StatusCode::UNPROCESSABLE_ENTITY, msg) }
 
 /// SQLite 与外部 HTTP 都是阻塞调用，统一放到阻塞线程池。
 pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Res<T> {
@@ -50,7 +50,7 @@ pub fn bearer(h: &HeaderMap) -> String {
     h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("").into()
 }
 pub fn user(app: &App, token: &str) -> Result<User> {
-    match auth::session_user(&app.db(), token, "client")? {
+    match auth::session_user(&app.db(), token)? {
         Some(u) => { app.limits.request(u.id)?; Ok(u) }
         None => fail(StatusCode::UNAUTHORIZED, "登录已失效，请重新登录"),
     }
@@ -79,10 +79,11 @@ pub fn router(app: Shared) -> Router {
         .route("/api/evidence/{id}", delete(delete_evidence))
         .route("/api/fx", get(get_fx).put(put_fx))
         .route("/api/budget", put(put_budget))
-        .route("/api/members", get(members).put(put_roles))
+        .merge(admin::router())
         .layer(DefaultBodyLimit::max(2 << 20))
         .merge(uploads)
         .layer(middleware::from_fn(limits::timeout))
+        .merge(admin::slow())
         .with_state(app)
 }
 
@@ -92,7 +93,7 @@ async fn login(State(a): State<Shared>, h: HeaderMap, Json(l): Json<GoogleLogin>
     let Ok(_permit) = app.limits.logins.try_acquire() else { return Ok(fail(StatusCode::TOO_MANY_REQUESTS, "登录人数较多，请稍后再试")?) };
     blocking(move || {
         let user = match auth::google(&a, &l) { Ok(u) => u, Err(e) => return fail(StatusCode::FORBIDDEN, e.to_string()) };
-        let token = auth::new_session(&a.db(), user.id, "client")?;
+        let token = auth::new_session(&a.db(), user.id)?;
         Ok(Json(Session { token, user }))
     }).await
 }
@@ -114,7 +115,7 @@ async fn sync(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Since>) -> 
         }
         let mut st = tx.prepare("SELECT id FROM deleted WHERE rev>?1 AND (owner_id=?2 OR ?3)")?;
         for id in st.query_map(params![q.since, me.id, me.is_finance], |r| r.get::<_, String>(0))? { deleted.push(id?); }
-        let backup_alert = if me.is_finance || me.is_admin || me.is_sysadmin { backup::alert(&a) } else { None };
+        let backup_alert = if me.is_finance || me.is_manager() { backup::alert(&a) } else { None };
         let budget = if me.is_finance { db::budget(&tx)? } else { None };
         Ok(Json(SyncResponse { rev: db::meta(&tx, "rev")?.parse()?, epoch: db::meta(&tx, "epoch")?, me, payments, deleted, fx_alert, backup_alert, today_rate, budget, categories: db::categories(&tx)?, min_client: MIN_CLIENT.into(), server_version: env!("CARGO_PKG_VERSION").into() }))
     }).await
@@ -408,48 +409,6 @@ async fn rate_check(State(a): State<Shared>, h: HeaderMap, Path(id): Path<String
         if !user(&a, &bearer(&h))?.is_finance { return fail(StatusCode::FORBIDDEN, "需要财务权限"); }
         let Some(p) = db::payment(&a.db(), &id)?.filter(|p| p.status != Status::Draft) else { return fail(StatusCode::NOT_FOUND, "找不到这笔申请") };
         Ok(Json(fx::check(&a, &p)))
-    }).await
-}
-
-fn member_list(c: &rusqlite::Connection, me: &User) -> Result<Members> {
-    let mut st = c.prepare(&format!("SELECT {},disabled FROM users ORDER BY disabled,name", db::USER_COLS))?;
-    let list = st.query_map([], |r| Ok(Member { user: db::user_row(r)?, disabled: r.get("disabled")? }))?.collect::<Result<_, _>>()?;
-    Ok(Members { list, needs_code: totp::enabled(c, me.id)? })
-}
-fn sysadmin(a: &App, h: &HeaderMap) -> Result<User> {
-    let me = user(a, &bearer(h))?;
-    if me.is_sysadmin { Ok(me) } else { fail(StatusCode::FORBIDDEN, "需要系统管理员权限") }
-}
-async fn members(State(a): State<Shared>, h: HeaderMap) -> Res<Json<Members>> {
-    blocking(move || { let me = sysadmin(&a, &h)?; Ok(Json(member_list(&a.db(), &me)?)) }).await
-}
-
-/// 对外开放的只有“改身份”这一项。增删成员、停用、重置登录仍只能在服务器本机的控制台做。
-async fn put_roles(State(a): State<Shared>, h: HeaderMap, Json(r): Json<SetRoles>) -> Res<Json<Members>> {
-    blocking(move || {
-        let me = sysadmin(&a, &h)?;
-        if r.changes.is_empty() || r.changes.len() > 500 { return bad("没有要保存的修改"); }
-        let mut c = a.db();
-        let tx = c.transaction()?;
-        // 客户端会话长达 30 天；开启了两步验证的，光有电脑或令牌不足以改权限。
-        if totp::enabled(&tx, me.id)? {
-            if r.code.trim().is_empty() { return bad("请输入两步验证的动态码"); }
-            a.limits.second_factor(me.id)?;
-            if totp::verify(&tx, me.id, &r.code, chrono::Utc::now().timestamp())?.is_none() { return bad("动态码不正确或已用过，请等下一个动态码"); }
-        }
-        for x in &r.changes {
-            let Some(m) = member_list(&tx, &me)?.list.into_iter().find(|m| m.user.id == x.id) else { return bad("找不到这位成员") };
-            if m.disabled { return bad(format!("{} 已停用，不能修改权限", m.user.name)); }
-            if m.user.roles() != x.was { return fail(StatusCode::CONFLICT, format!("{} 的权限刚刚被别人改过，请核对后重试", m.user.name)); }
-            if x.id == me.id && !x.now.sysadmin { return bad("不能取消自己的系统管理员权限"); }
-            tx.execute("UPDATE users SET is_finance=?1,is_admin=?2,is_sysadmin=?3 WHERE id=?4", params![x.now.finance, x.now.admin, x.now.sysadmin, x.id])?;
-            let show = |r: Roles| if r == Roles::default() { "队员".into() } else { r.labels().join("、") };
-            db::audit(&tx, &me.email, &format!("在客户端修改 {} 的权限：{} → {}", m.user.email, show(x.was), show(x.now)))?;
-        }
-        db::bump(&tx, "rev")?; // 触发一次备份
-        let out = member_list(&tx, &me)?;
-        tx.commit()?;
-        Ok(Json(out))
     }).await
 }
 

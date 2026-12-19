@@ -9,6 +9,7 @@ mod setup;
 mod store;
 mod theme;
 mod tour;
+mod admin;
 mod ui;
 mod update;
 

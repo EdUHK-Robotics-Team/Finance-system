@@ -178,7 +178,7 @@ pub struct User {
     pub abbr: String,
     pub is_finance: bool,
     pub is_admin: bool,
-    /// 系统管理员：在客户端修改成员权限、查看服务端版本。
+    /// 系统管理员：管理员能做的都能做，另外只有他们能修改成员身份。
     #[serde(default)]
     pub is_sysadmin: bool,
 }
@@ -188,6 +188,8 @@ pub struct User {
 pub struct Roles { pub finance: bool, pub admin: bool, pub sysadmin: bool }
 
 impl User {
+    /// 能使用管理功能。只有系统管理员能改身份，其余两者一样。
+    pub fn is_manager(&self) -> bool { self.is_admin || self.is_sysadmin }
     pub fn roles(&self) -> Roles { Roles { finance: self.is_finance, admin: self.is_admin, sysadmin: self.is_sysadmin } }
 }
 impl Roles {
@@ -197,8 +199,68 @@ impl Roles {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Member { pub user: User, pub disabled: bool }
-/// 只发给系统管理员。
+pub struct Member {
+    pub user: User,
+    pub disabled: bool,
+    /// 登录过，已绑定 Google 账号。
+    #[serde(default)]
+    pub bound: bool,
+}
+impl Member {
+    pub fn edit(&self) -> MemberEdit { MemberEdit { name: self.user.name.clone(), abbr: self.user.abbr.clone(), disabled: self.disabled } }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MemberEdit { pub name: String, pub abbr: String, pub disabled: bool }
+
+/// 管理操作。带 `was` 的要与服务器上的现状一致，避免盖掉别人刚做的修改。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "kebab-case")]
+pub enum AdminOp {
+    /// 每行一位：邮箱,姓名,缩写（可空）。新成员一律是普通成员。
+    AddMembers { lines: String },
+    SaveMember { id: i64, was: MemberEdit, now: MemberEdit },
+    ResetLogin { id: i64 },
+    SetRoles { changes: Vec<RoleChange> },
+    AddCategory { name: String },
+    SaveCategory { was: Category, now: Category },
+    Backup,
+    RefreshRate,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Health { pub ok: bool, pub text: String }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AuditEntry { pub at: String, pub actor: String, pub text: String }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CategoryUse { pub category: Category, pub count: i64 }
+/// 只发给管理员和系统管理员。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AdminInfo {
+    pub two_factor: bool,
+    pub codes_left: i64,
+    /// 管理操作还能用多少秒；0 表示要先输入动态码。
+    pub unlocked: u64,
+    pub members: Vec<Member>,
+    pub categories: Vec<CategoryUse>,
+    pub backup: Health,
+    pub fx: Health,
+    pub audit: Vec<AuditEntry>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CodeRequest { pub code: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "kebab-case")]
+pub enum TwoFactorOp { Start, Enable { code: String }, NewCodes { code: String }, Disable { code: String } }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TwoFactorReply {
+    pub secret: String,
+    /// 验证器扫描的内容。
+    pub uri: String,
+    pub codes: Vec<String>,
+    /// 存成 txt 的恢复码。
+    pub text: String,
+}
+
+/// 0.3.0-rc.5 的客户端使用。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Members {
     pub list: Vec<Member>,

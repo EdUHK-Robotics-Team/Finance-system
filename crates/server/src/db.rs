@@ -72,7 +72,7 @@ pub const MIGRATIONS: &[Step] = &[
     |c| Ok(c.execute_batch("
         CREATE TABLE totp(user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, secret TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, last_step INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
         CREATE TABLE recovery_codes(user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, hash TEXT NOT NULL, PRIMARY KEY(user_id, hash)) WITHOUT ROWID;")?),
-    // 4：系统管理员。升级后没有人自动获得，由管理员在控制台勾选。
+    // 4：系统管理员。升级后没有人自动获得，由服务器上的命令指定。
     |c| Ok(c.execute_batch("ALTER TABLE users ADD COLUMN is_sysadmin INTEGER NOT NULL DEFAULT 0;")?),
 ];
 
