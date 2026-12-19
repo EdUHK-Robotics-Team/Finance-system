@@ -369,7 +369,7 @@ impl Payment {
         norm(self) == norm(other)
     }
 
-    /// 例：20261217-TB-STE-34
+    /// 例：20261217-TB-STZ-34
     pub fn code(&self) -> Option<String> {
         self.seq.map(|n| format!("{}-{}-{}-{n}", self.txn_date.format("%Y%m%d"), self.platform.code(), self.owner_abbr))
     }
@@ -621,7 +621,8 @@ pub fn extract_url(s: &str) -> Option<String> {
     is_url(&url).then_some(url)
 }
 
-/// 由姓名生成三位缩写：Steven Zhang → STE；被占用时依次尝试其他组合。
+/// 姓名写作“常用名 姓”，缩写取常用名前两个字母加姓的首字母：Steven Zhang → STZ。
+/// 被占用时依次尝试其他组合，先保留姓。
 pub fn make_abbr(name: &str, taken: &[String]) -> String {
     let words: Vec<String> = name.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty())
         .map(str::to_ascii_uppercase).collect();
@@ -632,9 +633,12 @@ pub fn make_abbr(name: &str, taken: &[String]) -> String {
     let pad = |s: String| format!("{s:X<3}");
     let mut tries = vec![];
     if !all.is_empty() {
+        if words.len() > 1 {
+            let n = first.len().min(2);
+            tries.push(pad(take(&first, 2) + &take(&last, 3 - n)));
+            tries.push(pad(take(&first, 1) + &take(&last, 2)));
+        }
         tries.push(pad(take(if first.len() >= 3 { &first } else { &all }, 3)));
-        tries.push(pad(take(&first, 2) + &take(&last, 1)));
-        tries.push(pad(take(&first, 1) + &take(&last, 2)));
     }
     let base = tries.first().map(|s| take(s, 2)).unwrap_or_else(|| "M".into());
     tries.extend((1..1000).map(|n| if n < 10 { format!("{base}{n}") } else { format!("{}{n}", take(&base, 1)) }));
@@ -1010,8 +1014,11 @@ mod tests {
     }
     #[test]
     fn abbreviations() {
-        assert_eq!(make_abbr("Steven Zhang", &[]), "STE");
-        assert_eq!(make_abbr("Stella Zhou", &["STE".into()]), "STZ");
+        assert_eq!(make_abbr("Steven Zhang", &[]), "STZ");
+        let taken = ["STZ", "SZH", "STE"].map(String::from);
+        for (n, want) in ["STZ", "SZH", "STE", "ST1"].into_iter().enumerate() { assert_eq!(make_abbr("Stella Zhou", &taken[..n]), want); }
+        assert_eq!(make_abbr("J Wong", &[]), "JWO");
+        assert_eq!(make_abbr("Robotics", &[]), "ROB");
         assert_eq!(make_abbr("Li Wei", &[]), "LIW");
         assert_eq!(make_abbr("张三", &[]), "M1");
         assert_eq!(money(d("-1234567.5")), "-1,234,567.50");

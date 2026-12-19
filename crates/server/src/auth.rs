@@ -103,9 +103,9 @@ mod tests {
         let c = db::open_and_upgrade(std::path::Path::new(":memory:"), std::path::Path::new(".")).unwrap();
         assert!(bind(&c, &id).is_err(), "不在名单中");
         db::add_user(&c, "a@x.hk", "Ann Lee", "", false, false).unwrap();
-        assert_eq!(bind(&c, &id).unwrap().abbr, "ANN");
+        assert_eq!(bind(&c, &id).unwrap().abbr, "ANL");
         assert!(bind(&c, &Identity { sub: "s2".into(), email: "a@x.hk".into() }).is_err(), "同邮箱不同账号");
-        assert_eq!(bind(&c, &Identity { sub: "s1".into(), email: "new@x.hk".into() }).unwrap().abbr, "ANN");
+        assert_eq!(bind(&c, &Identity { sub: "s1".into(), email: "new@x.hk".into() }).unwrap().abbr, "ANL");
         c.execute("UPDATE users SET disabled=1", []).unwrap();
         assert!(bind(&c, &id).is_err());
     }

@@ -153,7 +153,7 @@ fn full_workflow() {
     assert_eq!(c, 200, "{v}");
     let p = pay(v);
     assert_eq!((p.status, p.seq, p.rate_source), (Status::AwaitingEvidence, Some(1), RateSource::Fallback));
-    assert_eq!(p.code().unwrap(), format!("{}-TB-STE-1", today().format("%Y%m%d")));
+    assert_eq!(p.code().unwrap(), format!("{}-TB-STZ-1", today().format("%Y%m%d")));
     assert_eq!(req(&s, &ste, "PUT", &path, Some(json!(stale))).0, 409, "旧版本不能覆盖");
     assert_eq!(req(&s, &ste, "DELETE", &path, None).0, 422);
 
@@ -333,7 +333,7 @@ fn full_workflow() {
     let (id, old) = (sync(&ste, 0).me.id.to_string(), done.code().unwrap());
     assert_eq!(agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(&[("do", "save"), ("id", &id), ("name", "Steven Zhang"), ("abbr", "SZG")]).unwrap().status(), 303);
     let r = sync(&ste, done.rev);
-    assert_eq!(r.payments.iter().find(|p| p.id == done.id).unwrap().code().unwrap(), old.replace("-STE-", "-SZG-"));
+    assert_eq!(r.payments.iter().find(|p| p.id == done.id).unwrap().code().unwrap(), old.replace("-STZ-", "-SZG-"));
 
     // 领域：添加、改名、停用；重名和空名称不生效
     let form = |f: &[(&str, &str)]| assert_eq!(agent.post(&format!("{}/do", s.admin)).set("Origin", &s.admin).set("Cookie", &cookie).send_form(f).unwrap().status(), 303);
