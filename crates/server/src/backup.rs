@@ -41,6 +41,27 @@ pub fn list(cfg: &Config) -> Vec<(String, u64)> {
     v
 }
 
+fn taken(name: &str) -> Option<chrono::NaiveDateTime> { chrono::NaiveDateTime::parse_from_str(name.get(8..23)?, "%Y%m%d-%H%M%S").ok() }
+
+/// 后台备份的状况。重启后从头计数。
+#[derive(Default)]
+pub struct Health { pub error: Option<String>, failures: u32, last: Option<chrono::NaiveDateTime> }
+
+pub fn health(app: &App) -> std::sync::MutexGuard<'_, Health> { app.backup.lock().unwrap_or_else(|e| e.into_inner()) }
+pub fn succeeded(app: &App) { *health(app) = Health { last: Some(db::now().naive_local()), ..Default::default() }; }
+
+/// 给财务和管理员的提示。偶尔失败一次会自动重试，连续两次才提醒；具体错误只在控制台显示。
+pub fn alert(app: &App) -> Option<String> {
+    let h = health(app);
+    if h.failures < 2 { return None; }
+    // 备份盘没接上时读不到文件，所以也用内存里记住的时间。
+    let last = h.last.max(list(&app.cfg).first().and_then(|x| taken(&x.0)));
+    Some(match last {
+        Some(t) => format!("自动备份失败，最近一次成功是 {}。请联系服务器管理员处理", t.format("%Y-%m-%d %H:%M")),
+        None => "自动备份失败，目前找不到成功的备份。请联系服务器管理员处理".into(),
+    })
+}
+
 /// 两种备份分开计数：连续上传只会替换上传备份，不会挤掉每小时的备份。
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind { Hourly, Upload }
@@ -182,7 +203,6 @@ fn state(c: &Connection) -> Result<String> {
 /// 停顿这么久没有新变化就备份；一直有变化时最多等 MAX_WAIT。
 const QUIET: Duration = Duration::from_secs(3);
 const MAX_WAIT: Duration = Duration::from_secs(30);
-const RETRY: Duration = Duration::from_secs(300);
 
 struct Watch { saved: Option<String>, seen: Option<String>, first: Instant, last: Instant, retry: Option<Instant> }
 
@@ -194,16 +214,17 @@ fn tick(app: &App, w: &mut Watch) -> Result<()> {
         w.seen = Some(now.clone());
     }
     if w.retry.is_some_and(|t| Instant::now() < t) { return Ok(()); }
-    let newest = list(&app.cfg).into_iter().find(|x| !x.0.ends_with(UPLOAD))
-        .and_then(|(n, _)| chrono::NaiveDateTime::parse_from_str(n.get(8..23)?, "%Y%m%d-%H%M%S").ok());
+    let newest = list(&app.cfg).into_iter().find(|x| !x.0.ends_with(UPLOAD)).and_then(|x| taken(&x.0));
     let hourly = newest.is_none_or(|t| (db::now().naive_local() - t).num_minutes() >= app.cfg.backup_hours * 60);
     let upload = w.saved.as_ref() != Some(&now) && (w.last.elapsed() >= QUIET || w.first.elapsed() >= MAX_WAIT);
+    let mut done = false;
     for (due, kind) in [(upload, Kind::Upload), (hourly, Kind::Hourly)] {
         if !due { continue; }
-        let r = run(&app.cfg, kind);
-        *app.backup_error.lock().unwrap_or_else(|e| e.into_inner()) = r.as_ref().err().map(|e| format!("{e:#}"));
-        println!("备份完成 {}", r?.display());
+        println!("备份完成 {}", run(&app.cfg, kind)?.display());
+        done = true;
     }
+    // 到期的都成功才算恢复，否则一种成功会掩盖另一种一直失败。
+    if done { succeeded(app); }
     if upload { w.saved = Some(now); }
     w.retry = None;
     Ok(())
@@ -213,14 +234,17 @@ fn tick(app: &App, w: &mut Watch) -> Result<()> {
 pub fn background(app: &App) {
     // 以最近一份备份的内容为准：上次停机前没来得及备份的变化，启动后会补上。
     let saved = list(&app.cfg).first().and_then(|(n, _)| state(&Connection::open(app.cfg.backup_dir.join(n)).ok()?).ok());
+    health(app).last = list(&app.cfg).first().and_then(|x| taken(&x.0));
     let mut w = Watch { seen: saved.clone(), saved, first: Instant::now(), last: Instant::now(), retry: None };
     loop {
         // 出现意外错误也不能让备份从此停止。
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tick(app, &mut w))).unwrap_or_else(|_| Err(anyhow::anyhow!("内部错误")));
         if let Err(e) = r {
-            eprintln!("备份失败，5 分钟后重试: {e:#}");
-            *app.backup_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{e:#}"));
-            w.retry = Some(Instant::now() + RETRY);
+            eprintln!("备份失败，{} 秒后重试: {e:#}", app.cfg.backup_retry.as_secs());
+            let mut h = health(app);
+            h.error = Some(format!("{e:#}"));
+            h.failures += 1;
+            w.retry = Some(Instant::now() + app.cfg.backup_retry);
         }
         std::thread::sleep(Duration::from_secs(1));
     }

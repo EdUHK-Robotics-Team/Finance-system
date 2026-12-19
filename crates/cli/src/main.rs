@@ -204,8 +204,10 @@ fn run(args: &[&str]) -> Result<Value> {
                 cur.copy_editable_from(&p);
                 p = cur;
             } else if !dup {
-                if let Some(x) = api.mine()?.1.iter().find(|x| x.status != Status::Rejected && x.txn_date == p.txn_date && x.platform == p.platform && x.total() == p.total()) {
-                    bail!("已有一笔日期、平台、金额都相同的申请（{}，{}），可能重复。确实是另一笔时加 --allow-duplicate", x.code().unwrap_or_else(|| x.id.clone()), x.title());
+                use sha2::{Digest, Sha256};
+                let shots: Vec<_> = imgs.iter().filter(|x| x.0 == EvidenceKind::Payment).map(|x| (p.id.clone(), Sha256::digest(&x.1).iter().map(|b| format!("{b:02x}")).collect())).collect();
+                if let Some((x, why)) = api.mine()?.1.iter().find_map(|x| p.similar(x, &shots).map(|why| (x, why))) {
+                    bail!("已有一笔申请（{}，{}）可能重复：{why}。确实是另一笔时加 --allow-duplicate", x.code().unwrap_or_else(|| x.id.clone()), x.title());
                 }
             }
             let mut p = api.save(&p)?;

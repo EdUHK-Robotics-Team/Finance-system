@@ -607,3 +607,47 @@ fn abuse_and_failures_are_contained() {
     assert!(std::fs::read_dir(&b).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".partial")));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn repeated_backup_failures_reach_finance_and_admins() {
+    let dir = std::env::temp_dir().join(format!("finance-e2e-{}", uuid::Uuid::new_v4()));
+    run(&dir, &["add-user", "a@example.edu", "Ann Lee"]);
+    run(&dir, &["add-user", "f@example.edu", "Fin Wong", "finance"]);
+    run(&dir, &["add-user", ADMIN, "Test Admin", "admin"]);
+    let [ann, fin, adm] = ["a@example.edu", "f@example.edu", ADMIN].map(|e| run(&dir, &["client-token", e]));
+    let once = run(&dir, &["admin-token", ADMIN]);
+    let up = Arc::new(Mutex::new(true));
+    let fx = fake_hsbc(up.clone());
+    let s = start_with(dir.clone(), up, fx, &[("BACKUP_RETRY_SECONDS", "4")]);
+    let alert = |t: &str| { let (c, v) = req(&s, t, "GET", "/api/sync", None); assert_eq!(c, 200, "{v}"); v["backup_alert"].as_str().map(String::from) };
+    let until = |what: &str, ok: &dyn Fn() -> bool| {
+        for _ in 0..300 { if ok() { return; } std::thread::sleep(Duration::from_millis(100)); }
+        panic!("等不到：{what}");
+    };
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
+    let r = agent.post(&format!("{}/login", s.admin)).set("Origin", &s.admin).send_form(&[("token", &once)]).unwrap();
+    let cookie = r.header("set-cookie").unwrap().split(';').next().unwrap().to_string();
+    let home = || agent.get(&format!("{}/", s.admin)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
+    until("第一次备份", &|| home().contains("正常</span> 最近"));
+    assert_eq!(alert(&fin), None);
+
+    // 备份盘不见了：先失败一次，再失败才提醒
+    let (b, away) = (dir.join("backups"), dir.join("away"));
+    std::fs::rename(&b, &away).unwrap();
+    std::fs::write(&b, "").unwrap();
+    let d = draft(Kind::Reimburse);
+    assert_eq!(req(&s, &ann, "PUT", &format!("/api/payments/{}", d.id), Some(json!(d))).0, 200);
+    until("控制台显示失败", &|| home().contains("备份失败："));
+    assert_eq!(alert(&fin), None, "失败一次不打扰");
+    until("连续失败后提醒", &|| alert(&fin).is_some());
+    let text = alert(&fin).unwrap();
+    assert!(text.contains("最近一次成功是 20") && !text.contains(dir.to_str().unwrap()), "{text}");
+    assert_eq!(alert(&adm), Some(text), "只有管理员身份也能看到");
+    assert_eq!(alert(&ann), None, "普通队员看不到");
+
+    std::fs::remove_file(&b).unwrap();
+    std::fs::rename(&away, &b).unwrap();
+    until("恢复后提醒消失", &|| alert(&fin).is_none() && alert(&adm).is_none());
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}

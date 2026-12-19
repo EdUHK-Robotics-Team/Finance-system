@@ -35,7 +35,7 @@ Check ($title -like "安装 EdUHK*") "安装界面没有出现，窗口标题是
 
 Msi "install" "/i `"$Msi`" PARENTDIR=`"$parent`""
 Check ((Get-ChildItem $parent).Count -eq 1) "只应在所选位置建立一个文件夹"
-Check ((Get-ChildItem $app).Count -eq 3) "程序文件夹里应有三个文件"
+Check ((Get-ChildItem $app).Count -eq 4) "程序文件夹里应有四个文件"
 Check (Test-Path $link) "开始菜单快捷方式"
 Check (-not (Test-Path -LiteralPath $desktop)) "静默安装不应创建桌面快捷方式"
 Check (-not (Get-Process -Name eduhk-finance -ErrorAction SilentlyContinue)) "静默安装不应启动应用"
@@ -45,7 +45,7 @@ Check (-not (Test-Path $data)) "用户选择之前不能建立资料文件夹"
 
 # 再装一次等于修复或同版本覆盖，文件必须还在，并沿用原来的位置
 Msi "again" "/i `"$Msi`" REINSTALL=ALL"
-Check ((Get-ChildItem $app).Count -eq 3) "重装后文件还在"
+Check ((Get-ChildItem $app).Count -eq 4) "重装后文件还在"
 
 Check (-not (Test-Path -LiteralPath $desktop)) "修复不应创建桌面快捷方式"
 

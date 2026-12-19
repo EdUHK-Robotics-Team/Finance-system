@@ -39,6 +39,9 @@
           <Component Id="FontLicense" Guid="3D9E3C0F-12C8-4E7C-9C0A-6A2B8A7D4F33" Win64="yes">
             <File Id="FontLicenseTxt" Name="NotoSansSC-LICENSE.txt" Source="$(var.Assets)/NotoSansSC-LICENSE.txt" KeyPath="yes" />
           </Component>
+          <Component Id="License" Guid="7B1F0A52-9C64-4D0B-8E3A-52C7D4A9B146" Win64="yes">
+            <File Id="LicenseTxt" Name="LICENSE.txt" Source="$(var.Assets)/../../../LICENSE" KeyPath="yes" />
+          </Component>
         </Directory>
         </Directory>
       </Directory>
@@ -49,6 +52,7 @@
       <ComponentRef Id="App" />
       <ComponentRef Id="Cli" />
       <ComponentRef Id="FontLicense" />
+      <ComponentRef Id="License" />
     </Feature>
 
     <!-- 完成页只在完整交互安装时执行。两个私有属性互不影响，取消勾选时由 MSI 清空。 -->
