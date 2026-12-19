@@ -41,7 +41,7 @@ pub fn list(cfg: &Config) -> Vec<(String, u64)> {
     v
 }
 
-fn taken(name: &str) -> Option<chrono::NaiveDateTime> { chrono::NaiveDateTime::parse_from_str(name.get(8..23)?, "%Y%m%d-%H%M%S").ok() }
+pub fn taken(name: &str) -> Option<chrono::NaiveDateTime> { chrono::NaiveDateTime::parse_from_str(name.get(8..23)?, "%Y%m%d-%H%M%S").ok() }
 
 /// 后台备份的状况。重启后从头计数。
 #[derive(Default)]
@@ -50,7 +50,7 @@ pub struct Health { pub error: Option<String>, failures: u32, last: Option<chron
 pub fn health(app: &App) -> std::sync::MutexGuard<'_, Health> { app.backup.lock().unwrap_or_else(|e| e.into_inner()) }
 pub fn succeeded(app: &App) { *health(app) = Health { last: Some(db::now().naive_local()), ..Default::default() }; }
 
-/// 给财务和管理员的提示。偶尔失败一次会自动重试，连续两次才提醒；具体错误只在控制台显示。
+/// 给财务和管理员的提示。偶尔失败一次会自动重试，连续两次才提醒；具体错误只在“团队设定”的运行状态里显示。
 pub fn alert(app: &App) -> Option<String> {
     let h = health(app);
     if h.failures < 2 { return None; }

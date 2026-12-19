@@ -9,8 +9,7 @@ services:
       - data:/data
       - ${BACKUP_PATH:-backups}:/backups
     ports:
-      # 管理控制台只开放给服务器本机，经 SSH 隧道访问，不要改成 0.0.0.0。
-      - "127.0.0.1:8081:8081"
+      # 只给本机的反向代理使用，不要改成 0.0.0.0。
       - "127.0.0.1:8080:8080"
     read_only: true
     tmpfs: [/tmp]

@@ -12,7 +12,6 @@ use std::time::Duration;
 struct Identity { sub: String, email: String }
 
 pub fn random() -> String { URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>()) }
-pub fn challenge(verifier: &str) -> String { URL_SAFE_NO_PAD.encode(Sha256::digest(verifier)) }
 pub fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 pub fn hash(token: &str) -> String { hex(&Sha256::digest(token)) }
 
@@ -59,27 +58,18 @@ fn bind(c: &Connection, who: &Identity) -> Result<User> {
     Ok(c.query_row(&format!("SELECT {} FROM users WHERE id=?1", db::USER_COLS), [id], db::user_row)?)
 }
 
-/// scope：client（30 天）、admin（8 小时）或 admin-2fa（已过第一步、等待两步验证，10 分钟）。数据库只保存 token 的哈希。
-pub fn new_session(c: &Connection, user: i64, scope: &str) -> Result<String> {
+/// 客户端会话，30 天。数据库只保存 token 的哈希；scope 列是旧控制台留下的，现在只有 client。
+pub fn new_session(c: &Connection, user: i64) -> Result<String> {
     let token = random();
-    let ttl = match scope { "admin" => 8 * 3600, "admin-2fa" => 600, _ => 30 * 86400 };
     let now = Utc::now().timestamp();
     c.execute("DELETE FROM sessions WHERE expires_at<?1", [now])?;
-    c.execute("INSERT INTO sessions VALUES(?1,?2,?3,?4,?5)", params![hash(&token), user, scope, db::now_str(), now + ttl])?;
+    c.execute("INSERT INTO sessions VALUES(?1,?2,?3,?4,?5)", params![hash(&token), user, "client", db::now_str(), now + 30 * 86400])?;
     Ok(token)
 }
 
-pub fn session_user(c: &Connection, token: &str, scope: &str) -> Result<Option<User>> {
-    Ok(c.query_row("SELECT u.id,u.email,u.name,u.abbr,u.is_finance,u.is_admin,u.is_sysadmin FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?1 AND s.scope=?2 AND s.expires_at>?3 AND u.disabled=0",
-        params![hash(token), scope, Utc::now().timestamp()], db::user_row).optional()?)
-}
-
-/// 一次性口令：查找与作废是同一条语句，并发提交也只有一个能成功。
-pub fn take_once(c: &Connection, token: &str) -> Result<Option<User>> {
-    let id: Option<i64> = c.query_row("DELETE FROM sessions WHERE token_hash=?1 AND scope='admin-once' AND expires_at>?2 RETURNING user_id",
-        params![hash(token), Utc::now().timestamp()], |r| r.get(0)).optional()?;
-    let Some(id) = id else { return Ok(None) };
-    Ok(c.query_row(&format!("SELECT {} FROM users WHERE id=?1 AND disabled=0", db::USER_COLS), [id], db::user_row).optional()?)
+pub fn session_user(c: &Connection, token: &str) -> Result<Option<User>> {
+    Ok(c.query_row("SELECT u.id,u.email,u.name,u.abbr,u.is_finance,u.is_admin,u.is_sysadmin FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?1 AND s.scope='client' AND s.expires_at>?2 AND u.disabled=0",
+        params![hash(token), Utc::now().timestamp()], db::user_row).optional()?)
 }
 
 pub fn end_session(c: &Connection, token: &str) -> Result<()> {

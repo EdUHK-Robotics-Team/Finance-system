@@ -28,8 +28,11 @@ pub enum Cmd {
     FetchEvidence(EvidenceMeta),
     Fx(NaiveDate, Currency),
     ManualRate(ManualRate),
-    Members,
-    SetRoles { changes: Vec<RoleChange>, code: String },
+    AdminInfo,
+    Unlock(String),
+    Admin(AdminOp),
+    TwoFactor(TwoFactorOp),
+    ExportAll(PathBuf),
     SetBudget(Budget),
     SetCategory { id: String, category: String, version: i64 },
     Pdf { id: String, to: PathBuf },
@@ -54,7 +57,9 @@ pub enum Msg {
     /// 登录时使用的服务器地址，以及取得的会话。
     LoggedIn(String, Session),
     Synced { me: User, fx_alert: Option<String>, backup_alert: Option<String>, today_rate: RateInfo, budget: Option<Budget>, categories: Vec<Category>, min_client: String, server_version: String },
-    Members(Members),
+    /// 管理资料；为 true 时表示刚完成一项操作，可以关闭对话框。
+    Admin(AdminInfo, bool),
+    TwoFactor(TwoFactorReply),
     Update(crate::update::State),
     ServerUpdate(Option<String>),
     /// 本人刚完成的操作带来的新内容，不需要重新核对。
@@ -78,8 +83,6 @@ impl std::fmt::Display for Refused { fn fmt(&self, f: &mut std::fmt::Formatter) 
 impl std::error::Error for Refused {}
 fn code(e: &anyhow::Error) -> Option<u16> { e.downcast_ref::<Refused>().map(|r| r.0) }
 
-fn code_is(e: &anyhow::Error, n: u16) -> bool { code(e) == Some(n) }
-
 /// 服务器限速、繁忙或空间不足：稍后重试即可。
 fn wait(e: &anyhow::Error) -> bool { matches!(code(e), Some(408 | 429 | 503 | 507)) }
 
@@ -98,6 +101,23 @@ impl Api {
             Err(ureq::Error::Status(c, r)) => Err(Refused(c, r.into_json::<ApiError>().map(|e| tr(&e.error)).unwrap_or(t!("服务器返回 {c}"))).into()),
             Err(_) => Err(anyhow!("无法连接服务器")),
         }
+    }
+    /// 大文件：总时长不限，只要求一直有数据。完整收到才改成正式文件名。
+    fn download(&self, path: &str, to: &std::path::Path) -> Result<()> {
+        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(600)).build();
+        let r = Self::check(agent.post(&format!("{}{path}", self.base)).set("Authorization", &format!("Bearer {}", self.token)).call())?;
+        let want: Option<u64> = r.header("content-length").and_then(|n| n.parse().ok());
+        let mut name = to.file_name().context("文件名无效")?.to_os_string();
+        name.push(".partial");
+        let tmp = to.with_file_name(name);
+        let write = || -> Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            let n = std::io::copy(&mut r.into_reader(), &mut f).context(t!("下载中断，请重试"))?;
+            anyhow::ensure!(want.is_none_or(|w| w == n), "{}", t!("下载中断，请重试"));
+            f.sync_all()?;
+            Ok(std::fs::rename(&tmp, to)?)
+        };
+        write().inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })
     }
     fn call<T: DeserializeOwned>(&self, method: &str, path: &str) -> Result<T> { Ok(Self::check(self.req(method, path).call())?.into_json()?) }
     fn send<T: DeserializeOwned>(&self, method: &str, path: &str, body: impl Serialize) -> Result<T> { Ok(Self::check(self.req(method, path).send_json(body))?.into_json()?) }
@@ -247,16 +267,42 @@ impl Worker {
                 self.say(Msg::Info(t!("汇率已保存，更新了 {n} 笔使用 Fallback 的申请")));
                 self.sync()
             }
-            Cmd::Members => { self.say(Msg::Members(self.api()?.call("GET", "/api/members")?)); Ok(()) }
-            Cmd::SetRoles { changes, code } => {
-                match self.api()?.send::<Members>("PUT", "/api/members", SetRoles { changes, code }) {
-                    Ok(m) => { self.say(Msg::Members(m)); self.say(Msg::Info(t!("权限已保存，对方下次同步后生效").into())); self.sync() }
+            Cmd::AdminInfo => match self.api()?.call("GET", "/api/admin") {
+                Ok(i) => { self.say(Msg::Admin(i, false)); Ok(()) }
+                Err(e) if code(&e) == Some(404) => Err(Refused(404, t!("服务端版本较旧，升级后才能在这里管理").into()).into()),
+                Err(e) => Err(e),
+            },
+            Cmd::Unlock(code) => {
+                self.say(Msg::Admin(self.api()?.send("POST", "/api/admin/unlock", CodeRequest { code })?, false));
+                Ok(())
+            }
+            Cmd::Admin(op) => {
+                let text = match &op {
+                    AdminOp::AddMembers { .. } => t!("成员已添加"),
+                    AdminOp::SetRoles { .. } => t!("权限已保存，对方下次同步后生效"),
+                    AdminOp::ResetLogin { .. } => t!("已重置登录，对方需要重新登录"),
+                    AdminOp::Backup => t!("备份完成"),
+                    AdminOp::RefreshRate => t!("汇率已更新"),
+                    _ => t!("已保存"),
+                };
+                match self.api()?.send("POST", "/api/admin", op) {
+                    Ok(i) => { self.say(Msg::Admin(i, true)); self.say(Msg::Info(text.into())); self.sync() }
                     Err(e) => {
-                        // 别人刚改过：取回最新的，让操作者重新核对。
-                        if code_is(&e, 409) { self.say(Msg::Members(self.api()?.call("GET", "/api/members")?)); }
+                        // 别人刚改过：取回最新的，让操作者重新核对。解锁到期时也要更新显示。
+                        if let Some(c @ (403 | 409)) = code(&e) { self.say(Msg::Admin(self.api()?.call("GET", "/api/admin")?, c == 409)); }
                         Err(e)
                     }
                 }
+            }
+            Cmd::TwoFactor(op) => {
+                self.say(Msg::TwoFactor(self.api()?.send("POST", "/api/2fa", op)?));
+                Ok(())
+            }
+            Cmd::ExportAll(to) => {
+                self.api()?.download("/api/admin/export", &to)?;
+                self.say(Msg::Info(t!("已导出到 {}", to.display())));
+                self.say(Msg::Admin(self.api()?.call("GET", "/api/admin")?, false));
+                Ok(())
             }
             Cmd::Pdf { id, to } => {
                 let (p, _) = self.store.lock().unwrap().payment(&id)?.context(t!("找不到申请"))?;
@@ -731,5 +777,27 @@ mod tests {
         assert_eq!(wait_code(&l, "s1", &AtomicBool::new(false), Duration::from_secs(5)).unwrap(), "4/0Ab-c");
         t.join().unwrap();
         assert!(wait_code(&l, "s1", &AtomicBool::new(true), Duration::from_secs(5)).is_err());
+    }
+    /// 导出中断时不能留下看似完整的文件，也不能弄坏原来的同名文件。
+    #[test]
+    fn interrupted_downloads_leave_nothing_behind() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || for body in ["half", "complete!!"] {
+            let (mut s, _) = l.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            loop { let mut h = String::new(); r.read_line(&mut h).unwrap(); if h.trim().is_empty() { break; } }
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{body}").unwrap();
+        });
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let to = dir.join("all.zip");
+        std::fs::write(&to, "old").unwrap();
+        let api = Api::new(&base, "t");
+        assert!(api.download("/x", &to).is_err());
+        assert_eq!((std::fs::read(&to).unwrap(), std::fs::read_dir(&dir).unwrap().count()), (b"old".to_vec(), 1));
+        api.download("/x", &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"complete!!");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
