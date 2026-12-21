@@ -1,0 +1,83 @@
+# 仅为当前版本构建 Windows 和 Debian 附件。macOS 因托管机容量不足改用本地同标签构建。
+# 测试和依赖检查见原标签的发布工作流。这里只上传构建产物，不发布版本。
+name: rc9-platform-packages
+on:
+  push:
+    branches: [build/rc9-platform-packages]
+permissions: { contents: read }
+env:
+  CARGO_TERM_COLOR: always
+  FINANCE_NO_KEYCHAIN: "1"
+  FINANCE_SERVER_URL: ${{ vars.FINANCE_SERVER_URL }}
+jobs:
+  debian:
+    strategy:
+      matrix: { os: [ubuntu-24.04, ubuntu-24.04-arm] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    # 在 Debian 12 中编译，使安装包兼容 Debian 12 及以上
+    container: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: "4e38ab73374d7a392586df86e5a519a618c5dfa0"
+          persist-credentials: false
+      - run: cargo build --release --locked -p finance-client -p finance-cli
+      - run: packaging/build-deb.sh
+      - uses: actions/upload-artifact@v7
+        with: { name: "pkg-deb-${{ matrix.os }}", path: dist/*.deb, if-no-files-found: error }
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env: { RUSTFLAGS: "-C target-feature=+crt-static" }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: "4e38ab73374d7a392586df86e5a519a618c5dfa0"
+          persist-credentials: false
+      - run: cargo build --release --locked -p finance-client -p finance-cli
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-bin
+          path: |
+            target/release/eduhk-finance.exe
+            target/release/eduhk-finance-cli.exe
+          if-no-files-found: error
+
+  msi:
+    needs: windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # 固定 Debian 13，因为 build.py 针对它的 wixl 0.106 处理了几个缺陷
+    container: debian:trixie
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends wixl msitools imagemagick python3 ca-certificates gcc-mingw-w64-x86-64-posix
+      - uses: actions/checkout@v7
+        with:
+          ref: "4e38ab73374d7a392586df86e5a519a618c5dfa0"
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with: { name: windows-bin, path: bin }
+      - run: packaging/build-msi.sh bin
+      - uses: actions/upload-artifact@v7
+        with: { name: pkg-windows, path: dist/*.msi, if-no-files-found: error }
+
+  # 在真正的 Windows 上安装、重装、卸载一遍，确认装得上、不留垃圾
+  msi-test:
+    needs: msi
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: "4e38ab73374d7a392586df86e5a519a618c5dfa0"
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with: { name: pkg-windows, path: msi }
+      - shell: pwsh
+        run: packaging/windows/test-msi.ps1 (Get-ChildItem msi/*.msi).FullName
+      # 截图供发布前人工检查安装界面
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with: { name: msi-test, path: msi-test, if-no-files-found: warn }
