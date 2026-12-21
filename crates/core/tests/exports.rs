@@ -35,6 +35,9 @@ fn docx_and_xlsx() {
         let mut xml = String::new();
         zip::ZipArchive::new(std::io::Cursor::new(&docx)).unwrap().by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
         assert!(xml.contains(">34-delivery<") && xml.contains(">34-1.2<") && xml.contains("&lt;304&gt; &amp;"));
+        // 每笔的第一行写完整编号，与凭证 PDF 的文件名一致，不能只写第几笔。
+        for p in &ps { assert_eq!(xml.matches(&format!(">{}<", p.code().unwrap())).count(), 1); }
+        assert!(!xml.contains(">1<"));
         assert_eq!(xml.matches("</w:tr>").count(), 3 + 34.max(ps.len() * 5));
         let xlsx = excel::export(&ps, &[Category { id: "mech".into(), name: "Mech 相关".into(), archived: true }]).unwrap();
         let mut strings = String::new();
