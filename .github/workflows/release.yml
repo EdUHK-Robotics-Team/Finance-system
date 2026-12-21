@@ -99,8 +99,22 @@ jobs:
       - run: packaging/build-macos.sh
       # 用真正的安装包走一遍客户端的一键更新
       - run: packaging/test-update.sh dist/*.dmg
+      - run: packaging/macos/package-installer.sh
+      - name: 签署 macOS 安装清单
+        env:
+          FINANCE_INSTALL_SIGNING_KEY: ${{ secrets.FINANCE_INSTALL_SIGNING_KEY }}
+        run: packaging/macos/sign-installer.sh
+      - name: 在临时目录测试首次安装、升级、验签和失败还原
+        run: packaging/macos/test-installer.sh
       - uses: actions/upload-artifact@v7
-        with: { name: pkg-macos, path: dist/*.dmg, if-no-files-found: error }
+        with:
+          name: pkg-macos
+          if-no-files-found: error
+          path: |
+            dist/*.dmg
+            dist/*_universal.tar.gz
+            dist/install.sh
+            dist/update-darwin-universal.json*
 
   windows:
     needs: [check, audit, docker, desktop]
@@ -167,4 +181,15 @@ jobs:
           sha256sum -- * > SHA256SUMS.txt
           PRE=""
           case "$GITHUB_REF_NAME" in *-*) PRE="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" --draft $PRE --verify-tag --generate-notes --title "$GITHUB_REF_NAME" -- *
+          # 预发布标签不能走 latest。执行前先核对这份脚本的摘要，下载中断时不会运行残缺脚本。
+          url="https://github.com/$GH_REPO/releases/download/$GITHUB_REF_NAME/install.sh"
+          hash=$(sha256sum install.sh | cut -d' ' -f1)
+          {
+            echo '### macOS 一键安装'
+            echo '退出已打开的 Finance，复制下方整行到终端。仅从本仓库获取命令，也可下载 DMG 手动安装。首次打开仍可能出现 macOS 安全提示。'
+            echo
+            echo '```sh'
+            printf '%s\n' "(f=\$(mktemp) && trap 'rm -f \"\$f\"' EXIT && curl -qfsSL --proto '=https' '$url' -o \"\$f\" && echo '$hash  '\"\$f\" | shasum -a 256 -c - && /bin/sh \"\$f\")"
+            echo '```'
+          } > ../install-notes.md
+          gh release create "$GITHUB_REF_NAME" --draft $PRE --verify-tag --generate-notes --notes-file ../install-notes.md --title "$GITHUB_REF_NAME" -- *
