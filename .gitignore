@@ -22,3 +22,6 @@ finance-export-*.zip
 
 # 本机端到端测试使用的邮箱不进入仓库或构建上下文。
 /crates/server/tests/accounts.local
+
+# Swift 构建产物和模块缓存只供本机测试。
+/tools/receipts-mac/build/

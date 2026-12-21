@@ -44,6 +44,10 @@
 6. 队员明确同意后才能 `submit <id> --confirm-total <合计>`。不要自行提交。
 7. 凭证不齐也可以先提交取得编号，之后用 `evidence` 补上，再 `submit` 一次进入最终审核。
 
+## 用 iPhone 镜像取图（可选）
+
+仅在本人要求取图并已启用镜像助手时，先用 `mirror_status` 和 `mirror_view` 确认画面，再用 `mirror_save` 保存。把返回的 `saved` 路径放入对应的凭证数组。订单图须能证明已送达才可放入 `evidence.delivered`，独立付款图放入 `evidence.payment`，实物照另补。同名只便于找图，仍要核对交易。只要求取图时到此停止，不运行 `create` 或 `submit`。
+
 ## JSON 格式
 
 `template` 命令会输出下面这份样例。
