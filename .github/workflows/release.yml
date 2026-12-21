@@ -106,6 +106,8 @@ jobs:
         run: packaging/macos/sign-installer.sh
       - name: 在临时目录测试首次安装、升级、验签和失败还原
         run: packaging/macos/test-installer.sh
+      - name: 构建通用版镜像助手并从发行包测试安装
+        run: python3 packaging/macos/package-mcp.py
       - uses: actions/upload-artifact@v7
         with:
           name: pkg-macos
@@ -113,6 +115,7 @@ jobs:
           path: |
             dist/*.dmg
             dist/*_universal.tar.gz
+            dist/EdUHK-Finance-MCP_*_macOS_universal.zip
             dist/install.sh
             dist/update-darwin-universal.json*
 
@@ -189,6 +192,17 @@ jobs:
           sed '1d;$d' install-block.md > install-notes.md
           grep -q '^curl .* | sh -s -- --prerelease$' install-notes.md
           cd files
+          mcp="EdUHK-Finance-MCP_${GITHUB_REF_NAME#v}_macOS_universal.zip"
+          test -s "$mcp"
+          unzip -tq "$mcp"
+          cat >> ../install-notes.md <<EOF
+
+          ## iPhone 镜像凭证助手（Mac 可选）
+
+          [下载 MCP 通用安装包](https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$mcp) · [安装与使用说明](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/tools/receipts-mac/README.md)
+
+          支持 macOS 15 及以上的 Apple 芯片和 Intel Mac，需能使用 iPhone 镜像。解压后双击 **Install MCP.command**，按提示把配置加入 AI 客户端并重启。无需 Xcode，默认由本人翻页。工具未获 Apple 公证，打开前请核对来源和 SHA256SUMS.txt。
+          EOF
           sha256sum -- * > SHA256SUMS.txt
           PRE=""
           case "$GITHUB_REF_NAME" in *-*) PRE="--prerelease" ;; esac
