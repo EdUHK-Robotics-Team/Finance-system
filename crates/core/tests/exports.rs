@@ -17,6 +17,8 @@ fn sample(n_extra: usize) -> Vec<Payment> {
     p.rate = Some("1.13".parse().unwrap());
     p.rate_source = RateSource::Fallback;
     p.rate_note = "未取得汇丰汇率".into();
+    p.status = Status::Approved;
+    p.submission = Some(Submission { department: Department::Ses, no: 3, at: "2026-12-21 10:00:00".into(), actor: "Lee".into() });
     let mut v = vec![p.clone()];
     for i in 0..n_extra {
         let mut q = p.clone();
@@ -43,6 +45,7 @@ fn docx_and_xlsx() {
         let mut strings = String::new();
         zip::ZipArchive::new(std::io::Cursor::new(&xlsx)).unwrap().by_name("xl/sharedStrings.xml").unwrap().read_to_string(&mut strings).unwrap();
         assert!(strings.contains("Mech 相关"), "停用的领域仍要显示名称");
+        assert!(strings.contains("第几次提交") && strings.contains(">SES<") && strings.contains("已提交部门"));
         if let Some(d) = &dir {
             std::fs::write(format!("{d}/{name}.docx"), docx).unwrap();
             std::fs::write(format!("{d}/{name}.xlsx"), xlsx).unwrap();

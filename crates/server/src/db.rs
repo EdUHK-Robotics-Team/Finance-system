@@ -74,6 +74,11 @@ pub const MIGRATIONS: &[Step] = &[
         CREATE TABLE recovery_codes(user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, hash TEXT NOT NULL, PRIMARY KEY(user_id, hash)) WITHOUT ROWID;")?),
     // 4：系统管理员。升级后没有人自动获得，由服务器上的命令指定。
     |c| Ok(c.execute_batch("ALTER TABLE users ADD COLUMN is_sysadmin INTEGER NOT NULL DEFAULT 0;")?),
+    // 5：提交给部门。次数按部门连续；一笔申请可以多次提交，submission_id 是最近一次，全部历史在 submission_items。
+    |c| Ok(c.execute_batch("
+        CREATE TABLE submissions(id INTEGER PRIMARY KEY, department TEXT NOT NULL, no INTEGER NOT NULL, at TEXT NOT NULL, actor TEXT NOT NULL, UNIQUE(department, no));
+        CREATE TABLE submission_items(submission_id INTEGER NOT NULL REFERENCES submissions(id), payment_id TEXT NOT NULL REFERENCES payments(id), PRIMARY KEY(submission_id, payment_id)) WITHOUT ROWID;
+        ALTER TABLE payments ADD COLUMN submission_id INTEGER REFERENCES submissions(id);")?),
 ];
 
 /// 当前程序使用的数据库版本。
@@ -223,7 +228,8 @@ fn parse_opt(r: &Row, col: &str) -> rusqlite::Result<Option<Decimal>> {
 
 /// cond 只能是程序内的常量条件。
 pub fn payments(c: &Connection, cond: &str, args: impl rusqlite::Params) -> Result<Vec<Payment>> {
-    let mut st = c.prepare(&format!("SELECT p.*, u.name AS owner_name, u.abbr AS owner_abbr FROM payments p JOIN users u ON u.id=p.owner_id WHERE {cond}"))?;
+    let mut st = c.prepare(&format!("SELECT p.*, u.name AS owner_name, u.abbr AS owner_abbr, s.department AS sent_to, s.no AS sent_no, s.at AS sent_at, s.actor AS sent_by
+        FROM payments p JOIN users u ON u.id=p.owner_id LEFT JOIN submissions s ON s.id=p.submission_id WHERE {cond}"))?;
     let mut list: Vec<Payment> = st.query_map(args, |r| Ok(Payment {
         id: r.get("id")?, kind: parse(r, "kind")?, platform: parse(r, "platform")?, platform_other: r.get("platform_other")?,
         txn_date: parse(r, "txn_date")?, currency: parse(r, "currency")?, pay_method: parse(r, "pay_method")?, card_no: r.get("card_no")?,
@@ -232,6 +238,10 @@ pub fn payments(c: &Connection, cond: &str, args: impl rusqlite::Params) -> Resu
         owner_id: r.get("owner_id")?, owner_name: r.get("owner_name")?, owner_abbr: r.get("owner_abbr")?, status: parse(r, "status")?,
         seq: r.get("seq")?, rate: parse_opt(r, "rate")?, rate_source: parse(r, "rate_source")?, rate_note: r.get("rate_note")?,
         purchase_approved: r.get("purchase_approved")?, approved_hkd: parse_opt(r, "approved_hkd")?,
+        submission: match r.get::<_, Option<i64>>("sent_no")? {
+            Some(no) => Some(Submission { department: parse(r, "sent_to")?, no, at: r.get("sent_at")?, actor: r.get("sent_by")? }),
+            None => None,
+        },
         evidence: vec![], events: vec![], version: r.get("version")?, rev: r.get("rev")?, updated_at: r.get("updated_at")?,
     }))?.collect::<Result<_, _>>()?;
     let mut prod = c.prepare_cached("SELECT title,url FROM products WHERE payment_id=?1 ORDER BY pos")?;
@@ -256,7 +266,22 @@ pub fn payment(c: &Connection, id: &str) -> Result<Option<Payment>> {
     Ok(payments(c, "p.id=?1", [id])?.pop())
 }
 
-/// 写入付款及其商品，分配新的 rev。必须在事务内调用。
+/// 每个部门已经提交过几次，没有提交过的为 0。
+pub fn submitted(c: &Connection) -> Result<Vec<DepartmentCount>> {
+    Department::ALL.iter().map(|d| Ok(DepartmentCount { department: *d, last: c.query_row("SELECT coalesce(max(no),0) FROM submissions WHERE department=?1", [d.code()], |r| r.get(0))? })).collect()
+}
+/// 记录一次提交，返回它的 ID。必须在事务内调用。
+pub fn add_submission(c: &Connection, d: Department, no: i64, actor: &str) -> Result<i64> {
+    c.execute("INSERT INTO submissions(department,no,at,actor) VALUES(?1,?2,?3,?4)", params![d.code(), no, now_str(), actor])?;
+    Ok(c.last_insert_rowid())
+}
+pub fn set_submission(c: &Connection, payment: &str, submission: Option<i64>) -> Result<()> {
+    c.execute("UPDATE payments SET submission_id=?1 WHERE id=?2", params![submission, payment])?;
+    if let Some(s) = submission { c.execute("INSERT INTO submission_items VALUES(?1,?2)", params![s, payment])?; }
+    Ok(())
+}
+
+/// 写入付款及其商品，分配新的 rev。提交部门由 `set_submission` 另写。必须在事务内调用。
 pub fn save(c: &Connection, p: &Payment) -> Result<()> {
     let rev = bump(c, "rev")?;
     c.execute("INSERT INTO payments(id,owner_id,kind,status,seq,platform,platform_other,txn_date,currency,pay_method,card_no,delivery_fee,adjustment,note,rate,rate_source,rate_note,purchase_approved,approved_hkd,version,rev,updated_at,category)
@@ -387,6 +412,23 @@ mod upgrade_tests {
             let c = upgrade(c, &d.join("b"), MIGRATIONS).unwrap();
             let ids: Vec<i64> = c.prepare("SELECT id FROM users WHERE is_sysadmin=1").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
             assert_eq!((ids, payments(&c, "1", []).unwrap().len(), count(&c, "users")), (want, 7, 3));
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    /// 版本 5 的样本：提交给部门的记录原样保留，次数接着往下数。
+    #[test]
+    fn department_submissions_survive_upgrades() {
+        for (sql, last, sent) in [(include_str!("../tests/fixtures/v4.sql"), 0, 0), (include_str!("../tests/fixtures/v5.sql"), 2, 1)] {
+            let d = dir();
+            std::fs::create_dir_all(&d).unwrap();
+            let c = Connection::open(d.join("finance.db")).unwrap();
+            c.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+            c.execute_batch(sql).unwrap();
+            let c = upgrade(c, &d.join("b"), MIGRATIONS).unwrap();
+            let ps = payments(&c, "1", []).unwrap();
+            assert_eq!((ps.len(), ps.iter().filter(|p| p.stage() == Status::Sent).count(), count(&c, "submission_items")), (7, sent, last));
+            assert_eq!(submitted(&c).unwrap(), [DepartmentCount { department: Department::Mit, last }, DepartmentCount { department: Department::Ses, last: 0 }]);
             std::fs::remove_dir_all(d).unwrap();
         }
     }

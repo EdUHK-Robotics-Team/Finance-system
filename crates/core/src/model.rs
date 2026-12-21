@@ -58,9 +58,16 @@ choices!(Status {
     AwaitingEvidence => "awaiting_evidence", "待补凭证";
     FinalReview => "final_review", "最终审核";
     Approved => "approved", "已通过";
+    // 只由 Payment::stage 得出，用于显示和筛选；数据库和接口里仍是 approved，旧客户端才读得懂。
+    Sent => "sent", "已提交部门";
     Paid => "paid", "已报销";
     Returned => "returned", "退回修改";
     Rejected => "rejected", "已拒绝";
+});
+// 财务把已通过的申请交给哪个部门报销。
+choices!(Department {
+    Mit => "MIT", "MIT";
+    Ses => "SES", "SES";
 });
 choices!(EvidenceKind {
     Delivered => "delivered", "物流已送达截图";
@@ -281,6 +288,36 @@ pub struct SetRoles {
     pub code: String,
 }
 
+/// 财务的一次提交：勾选的一批算一次，每个部门各自从 1 开始连续计数。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Submission {
+    pub department: Department,
+    pub no: i64,
+    pub at: String,
+    pub actor: String,
+}
+impl Submission {
+    pub fn label(&self) -> String { format!("{} 第 {} 次", self.department.label(), self.no) }
+}
+/// 某个部门已经提交过几次。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DepartmentCount { pub department: Department, pub last: i64 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubmitItem { pub id: String, pub version: i64, pub seen: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubmitRequest {
+    pub department: Department,
+    /// 操作者确认时看到的次数；别人刚提交过就会不同，要重新确认。
+    pub no: i64,
+    pub items: Vec<SubmitItem>,
+}
+
+/// 一起导出的申请若都属于同一次提交，返回那一次。
+pub fn same_submission(ps: &[Payment]) -> Option<&Submission> {
+    let first = ps.first()?.submission.as_ref()?;
+    ps.iter().all(|p| p.submission.as_ref().is_some_and(|s| (s.department, s.no) == (first.department, first.no))).then_some(first)
+}
+
 /// 一笔付款，对应编号 34。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Payment {
@@ -313,6 +350,9 @@ pub struct Payment {
     pub purchase_approved: bool,
     /// 采购获批时的港币金额，供终审对比。
     pub approved_hkd: Option<Decimal>,
+    /// 最近一次提交给部门；退回修改后清空，以前的提交保留在记录里。
+    #[serde(default)]
+    pub submission: Option<Submission>,
     pub evidence: Vec<EvidenceMeta>,
     pub events: Vec<Event>,
     pub version: i64,
@@ -388,6 +428,7 @@ impl Payment {
             rate_note: String::new(),
             purchase_approved: false,
             approved_hkd: None,
+            submission: None,
             evidence: vec![],
             events: vec![],
             version: 0,
@@ -621,6 +662,16 @@ impl Payment {
             .collect()
     }
 
+    /// 显示用的状态：已通过的申请交给部门后，显示为“已提交部门”。
+    pub fn stage(&self) -> Status { if self.status == Status::Approved && self.submission.is_some() { Status::Sent } else { self.status } }
+
+    /// 能否提交给部门。已提交过的可以再交，例如选错部门或被部门退回。
+    pub fn can_submit_to_department(&self, actor: &User) -> Result<(), String> {
+        if !actor.is_finance { return Err("需要财务权限".into()); }
+        if self.status != Status::Approved { return Err(format!("“{}”状态下不能提交给部门", self.status.label())); }
+        Ok(())
+    }
+
     /// 状态机。返回执行动作后的状态，或说明为什么不能执行。
     pub fn next(&self, action: Action, actor: &User, note: &str) -> Result<Status, String> {
         use Status::*;
@@ -660,6 +711,7 @@ impl Payment {
             (Action::Approve, FinalReview) => Ok(Approved),
             (Action::Return, Submitted | FinalReview | Approved) => Ok(Returned),
             (Action::Reject, Submitted | FinalReview | AwaitingEvidence) => Ok(Rejected),
+            (Action::MarkPaid, Approved) if self.submission.is_none() => Err("请先提交给部门，再标记为已报销。如果没有这个按钮，请更新客户端".into()),
             (Action::MarkPaid, Approved) => Ok(Paid),
             _ => Err(format!("“{}”状态下不能{}", self.status.label(), action.label())),
         }
@@ -771,6 +823,9 @@ pub struct SyncResponse {
     /// 仅发给财务成员；尚未设置时为空。
     #[serde(default)]
     pub budget: Option<Budget>,
+    /// 各部门已提交的次数，仅发给财务成员。
+    #[serde(default)]
+    pub submitted: Vec<DepartmentCount>,
     /// 全部领域，包括已停用的（旧申请仍要显示名称）。
     #[serde(default)]
     pub categories: Vec<Category>,
@@ -841,10 +896,10 @@ pub struct BudgetSummary {
 
 /// 在途 = 已提交且未报销（含退回修改中的）；草稿和已拒绝的不计。
 pub fn budget_summary<'a>(since: Option<NaiveDate>, payments: impl IntoIterator<Item = &'a Payment>) -> BudgetSummary {
-    const STAGES: [Status; 5] = [Status::Submitted, Status::AwaitingEvidence, Status::Returned, Status::FinalReview, Status::Approved];
+    const STAGES: [Status; 6] = [Status::Submitted, Status::AwaitingEvidence, Status::Returned, Status::FinalReview, Status::Approved, Status::Sent];
     let mut s = BudgetSummary { stages: STAGES.map(|x| (x, 0, Decimal::ZERO)).to_vec(), ..Default::default() };
     for p in payments.into_iter().filter(|p| since.is_none_or(|d| p.txn_date >= d)) {
-        let stage = s.stages.iter_mut().find(|x| x.0 == p.status);
+        let stage = s.stages.iter_mut().find(|x| x.0 == p.stage());
         if stage.is_none() && p.status != Status::Paid { continue; }
         let hkd = p.total_hkd(p.rate).unwrap_or_else(|| { s.unpriced += 1; Decimal::ZERO });
         match stage {
@@ -1036,6 +1091,33 @@ mod tests {
         assert!(p.next(Action::Approve, &fin, "").unwrap_err().contains("同一张图片"));
         p.evidence.pop();
         assert!(p.next(Action::Approve, &fin, "").is_err());
+    }
+    #[test]
+    fn department_comes_between_approval_and_payment() {
+        let (me, fin) = (user(1, false), user(2, true));
+        let mut p = sample();
+        p.status = Status::FinalReview;
+        assert!(p.can_submit_to_department(&fin).is_err(), "还没通过");
+        p.status = Status::Approved;
+        assert!(p.can_submit_to_department(&me).is_err());
+        assert_eq!((p.can_submit_to_department(&fin), p.stage()), (Ok(()), Status::Approved));
+        assert!(p.next(Action::MarkPaid, &fin, "").unwrap_err().contains("部门"));
+        let sent = |department, no| Some(Submission { department, no, at: String::new(), actor: String::new() });
+        p.submission = sent(Department::Mit, 2);
+        assert_eq!((p.stage(), p.next(Action::MarkPaid, &fin, "")), (Status::Sent, Ok(Status::Paid)));
+        assert_eq!(p.can_submit_to_department(&fin), Ok(()), "可以再次提交");
+        // 旧客户端不认识新状态，接口里不能出现。
+        assert_eq!(serde_json::to_value(&p).unwrap()["status"], "approved");
+        let s = budget_summary(None, [&p]);
+        assert_eq!((s.stages[5].1, s.pending_count), (1, 1), "提交部门后仍是在途");
+
+        let mut q = p.clone();
+        assert_eq!(same_submission(&[p.clone(), q.clone()]).unwrap().label(), "MIT 第 2 次");
+        q.submission = sent(Department::Ses, 2);
+        assert_eq!(same_submission(&[p.clone(), q.clone()]), None);
+        q.submission = None;
+        assert_eq!(same_submission(&[p, q]), None);
+        assert_eq!(same_submission(&[]), None);
     }
     #[test]
     fn purchase_needs_approval_first() {

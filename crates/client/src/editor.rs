@@ -36,7 +36,7 @@ impl App {
         ui.horizontal(|ui| {
             if ui.button(with(icon::ARROW_LEFT, t!("返回"))).clicked() { leave = true; }
             ui.label(strong(p.code().unwrap_or_else(|| t!("新{}", p.kind.show())), 22.0));
-            status_chip(ui, p.status, &p.status.show());
+            status_chip(ui, p.stage(), &p.stage().show());
             if !mine { ui.label(muted(format!("{} · {}", p.owner_name, p.kind.show()))); }
         });
         ui.add_space(4.0);
@@ -209,6 +209,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 let mut rows = vec![(t!("平台"), lang::platform(p))];
                 if !p.before_purchase() { rows.extend([(t!("交易日期"), p.txn_date.to_string()), (t!("付款方式"), lang::pay(p))]); }
+                if let Some(s) = &p.submission { rows.push((t!("提交部门"), format!("{} · {}", tr(&s.label()), s.at.get(..10).unwrap_or(&s.at)))); }
                 rows.push((t!("申请人"), format!("{} ({})", p.owner_name, p.owner_abbr)));
                 for (k, v) in rows {
                     ui.label(muted(k));
@@ -405,7 +406,8 @@ impl App {
                 }
             }
             // 放在下方，避免连续点击“审核通过”时误触。
-            if self.is_finance() && p.status == Status::Approved && ui.button(with(action_icon(Action::MarkPaid), t!("标记为已报销…"))).clicked() { self.ask_paid(std::slice::from_ref(p)); }
+            if self.is_finance() && p.status == Status::Approved && ui.button(with(icon::BUILDINGS, if p.submission.is_some() { t!("重新提交…") } else { t!("提交给部门…") })).clicked() { self.ask_send(std::slice::from_ref(p)); }
+            if self.is_finance() && p.stage() == Status::Sent && ui.button(with(action_icon(Action::MarkPaid), t!("标记为已报销…"))).clicked() { self.ask_paid(std::slice::from_ref(p)); }
             if !p.evidence.is_empty() && ui.button(with(icon::FILE_PDF, t!("导出凭证 PDF"))).clicked() {
                 let name = format!("{}.pdf", p.code().unwrap_or_else(|| "evidence".into()));
                 if let Some(to) = rfd::FileDialog::new().set_file_name(name).add_filter("PDF", &["pdf"]).save_file() { self.send(Cmd::Pdf { id: p.id.clone(), to }); }

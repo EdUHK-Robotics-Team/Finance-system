@@ -37,6 +37,8 @@ pub enum Cmd {
     SetCategory { id: String, category: String, version: i64 },
     Pdf { id: String, to: PathBuf },
     Export { ids: Vec<String>, dir: PathBuf, evidence: bool },
+    /// 把勾选的一批提交给部门。
+    SubmitTo(SubmitRequest),
     MarkPaid(Vec<(String, i64, String)>),
     Logout,
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -56,12 +58,14 @@ pub enum Msg {
     Purged,
     /// 登录时使用的服务器地址，以及取得的会话。
     LoggedIn(String, Session),
-    Synced { me: User, fx_alert: Option<String>, backup_alert: Option<String>, today_rate: RateInfo, budget: Option<Budget>, categories: Vec<Category>, min_client: String, server_version: String },
+    Synced { me: User, fx_alert: Option<String>, backup_alert: Option<String>, today_rate: RateInfo, budget: Option<Budget>, submitted: Vec<DepartmentCount>, categories: Vec<Category>, min_client: String, server_version: String },
     /// 管理资料；为 true 时表示刚完成一项操作，可以关闭对话框。
     Admin(AdminInfo, bool),
     TwoFactor(TwoFactorReply),
     Update(crate::update::State),
     ServerUpdate(Option<String>),
+    /// 刚提交给部门的申请，留在导出页上接着导出。
+    SentTo(Vec<String>),
     /// 本人刚完成的操作带来的新内容，不需要重新核对。
     Acted(String, String),
     Offline(String),
@@ -193,6 +197,24 @@ impl Worker {
                 self.say(Msg::Info(t!("已{}", Action::Approve.show())));
                 self.sync()
             }
+            Cmd::SubmitTo(r) => {
+                let done = match self.api()?.send::<Vec<Payment>>("POST", "/api/submissions", &r) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // 次数或内容已变：先取得最新的，再让财务重新确认。
+                        if code(&e) == Some(409) { self.sync()?; }
+                        return Err(e);
+                    }
+                };
+                for p in &done {
+                    self.store.lock().unwrap().pulled(p)?;
+                    self.say(Msg::Acted(p.id.clone(), p.seen()));
+                }
+                self.say(Msg::SentTo(done.iter().map(|p| p.id.clone()).collect()));
+                self.say(Msg::Changed);
+                self.say(Msg::Info(t!("已提交 {} 笔给 {}，这是第 {} 次", done.len(), r.department.label(), r.no)));
+                self.sync()
+            }
             Cmd::MarkPaid(list) => {
                 let (mut done, mut failed) = (0, vec![]);
                 for (id, version, seen) in &list {
@@ -316,7 +338,8 @@ impl Worker {
                 for id in &ids { ps.push(self.store.lock().unwrap().payment(id)?.context(t!("找不到申请"))?.0); }
                 ps.sort_by_key(|p| p.seq);
                 let cats: Vec<Category> = self.store.lock().unwrap().get("categories").and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_default();
-                let name = format!("Finance-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+                let batch = same_submission(&ps).map(|s| format!("{}-第{}次-", s.department.code(), s.no)).unwrap_or_default();
+                let name = format!("Finance-{batch}{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
                 let (out, tmp) = (dir.join(&name), dir.join(format!("{name}.partial")));
                 std::fs::create_dir(&tmp)?;
                 let write = || -> Result<()> {
@@ -495,7 +518,8 @@ impl Worker {
         let (rev, epoch, role) = { let s = self.store.lock().unwrap(); (s.get("rev").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0), s.get("epoch").unwrap_or_default(), s.get("role").unwrap_or_default()) };
         let mut since = if full { 0 } else { rev };
         let mut r: SyncResponse = api.call("GET", &format!("/api/sync?since={since}"))?;
-        let now_role = format!("{}:{}", r.me.id, r.me.is_finance);
+        // 旧版本不认识的字段没有存进缓存，所以换了版本也要全部重新取得。
+        let now_role = format!("{}:{}:{}", r.me.id, r.me.is_finance, env!("CARGO_PKG_VERSION"));
         if since != 0 && (r.epoch != epoch || r.rev < since || now_role != role) {
             since = 0;
             r = api.call("GET", "/api/sync?since=0")?;
@@ -513,7 +537,7 @@ impl Worker {
             s.set("categories", &serde_json::to_string(&r.categories)?)?;
         }
         self.say(Msg::Changed);
-        self.say(Msg::Synced { me: r.me, fx_alert: r.fx_alert, backup_alert: r.backup_alert, today_rate: r.today_rate, budget: r.budget, categories: r.categories, min_client: r.min_client, server_version: r.server_version });
+        self.say(Msg::Synced { me: r.me, fx_alert: r.fx_alert, backup_alert: r.backup_alert, today_rate: r.today_rate, budget: r.budget, submitted: r.submitted, categories: r.categories, min_client: r.min_client, server_version: r.server_version });
         busy.map_or(Ok(()), Err)
     }
 }
@@ -609,7 +633,7 @@ mod tests {
             assert!(first.starts_with("GET /api/sync?since=0 "), "{first}");
             loop { let mut h = String::new(); r.read_line(&mut h).unwrap(); if h.trim().is_empty() { break; } }
             let rate = RateInfo { date: p.txn_date, currency: Currency::Cny, rate: None, source: RateSource::Pending, note: String::new() };
-            let out = serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me, payments: vec![p], deleted: vec![], fx_alert: None, backup_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new(), server_version: String::new() }).unwrap();
+            let out = serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me, payments: vec![p], deleted: vec![], fx_alert: None, backup_alert: None, today_rate: rate, budget: None, submitted: vec![], categories: vec![], min_client: String::new(), server_version: String::new() }).unwrap();
             write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).unwrap();
         });
         w.sync().unwrap();
@@ -641,7 +665,7 @@ mod tests {
         let w = Worker { store: Arc::new(Mutex::new(store)), tx, ctx: Default::default() };
         let server = std::thread::spawn(move || {
             let rate = RateInfo { date: p.txn_date, currency: Currency::Cny, rate: None, source: RateSource::Pending, note: String::new() };
-            let out = serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me, payments: vec![], deleted: vec![p.id], fx_alert: None, backup_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new(), server_version: String::new() }).unwrap();
+            let out = serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me, payments: vec![], deleted: vec![p.id], fx_alert: None, backup_alert: None, today_rate: rate, budget: None, submitted: vec![], categories: vec![], min_client: String::new(), server_version: String::new() }).unwrap();
             for (status, data) in [(422, r#"{"error":"invalid"}"#), (200, out.as_str())] {
                 let (mut s, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(s.try_clone().unwrap());
@@ -694,7 +718,7 @@ mod tests {
                     }
                 } else {
                     let rate = RateInfo { date: "2026-12-18".parse().unwrap(), currency: Currency::Cny, rate: None, source: RateSource::Pending, note: String::new() };
-                    (200, serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me: user.clone(), payments: db.iter().cloned().collect(), deleted: vec![], fx_alert: None, backup_alert: None, today_rate: rate, budget: None, categories: vec![], min_client: String::new(), server_version: String::new() }).unwrap())
+                    (200, serde_json::to_string(&SyncResponse { rev: 1, epoch: "e".into(), me: user.clone(), payments: db.iter().cloned().collect(), deleted: vec![], fx_alert: None, backup_alert: None, today_rate: rate, budget: None, submitted: vec![], categories: vec![], min_client: String::new(), server_version: String::new() }).unwrap())
                 };
                 let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
             }

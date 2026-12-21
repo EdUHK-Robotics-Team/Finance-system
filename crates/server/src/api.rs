@@ -73,6 +73,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/sync", get(sync))
         .route("/api/payments/{id}", put(put_payment).delete(delete_payment))
         .route("/api/payments/{id}/action", post(action))
+        .route("/api/submissions", post(submit_to_department))
         .route("/api/payments/{id}/category", put(put_category))
         .route("/api/payments/{id}/rate", get(rate_check))
         .route("/api/evidence/{id}", get(get_evidence))
@@ -117,7 +118,8 @@ async fn sync(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Since>) -> 
         for id in st.query_map(params![q.since, me.id, me.is_finance], |r| r.get::<_, String>(0))? { deleted.push(id?); }
         let backup_alert = if me.is_finance || me.is_manager() { backup::alert(&a) } else { None };
         let budget = if me.is_finance { db::budget(&tx)? } else { None };
-        Ok(Json(SyncResponse { rev: db::meta(&tx, "rev")?.parse()?, epoch: db::meta(&tx, "epoch")?, me, payments, deleted, fx_alert, backup_alert, today_rate, budget, categories: db::categories(&tx)?, min_client: MIN_CLIENT.into(), server_version: env!("CARGO_PKG_VERSION").into() }))
+        let submitted = if me.is_finance { db::submitted(&tx)? } else { vec![] };
+        Ok(Json(SyncResponse { rev: db::meta(&tx, "rev")?.parse()?, epoch: db::meta(&tx, "epoch")?, me, payments, deleted, fx_alert, backup_alert, today_rate, budget, submitted, categories: db::categories(&tx)?, min_client: MIN_CLIENT.into(), server_version: env!("CARGO_PKG_VERSION").into() }))
     }).await
 }
 
@@ -307,10 +309,42 @@ async fn action(State(a): State<Shared>, h: HeaderMap, Path(id): Path<String>, J
         p.status = next;
         p.version += 1;
         db::save(&tx, &p)?;
+        // 退回修改后要重新审核、重新提交，不能沿用以前的提交。
+        if !matches!(next, Status::Approved | Status::Paid) { db::set_submission(&tx, &p.id, None)?; }
         db::event(&tx, &p.id, &me.name, &text)?;
         let p = db::payment(&tx, &id)?.context("保存后丢失")?;
         tx.commit()?;
         Ok(Json(p))
+    }).await
+}
+
+/// 财务把一批已通过的申请提交给部门。一批算一次，所以有一笔对不上就全部不提交。
+async fn submit_to_department(State(a): State<Shared>, h: HeaderMap, Json(r): Json<SubmitRequest>) -> Res<Json<Vec<Payment>>> {
+    blocking(move || {
+        let me = user(&a, &bearer(&h))?;
+        if !me.is_finance { return fail(StatusCode::FORBIDDEN, "需要财务权限"); }
+        if r.items.is_empty() || r.items.len() > 1000 { return bad("请选择 1–1000 笔申请"); }
+        let mut c = a.db();
+        let tx = c.transaction()?;
+        let last = db::submitted(&tx)?.iter().find(|x| x.department == r.department).map_or(0, |x| x.last);
+        if r.no != last + 1 { return fail(StatusCode::CONFLICT, format!("{} 刚刚有新的提交，现在应是第 {} 次，请重新确认", r.department.label(), last + 1)); }
+        let id = db::add_submission(&tx, r.department, r.no, &me.name)?;
+        let mut done = vec![];
+        for i in &r.items {
+            let Some(mut p) = db::payment(&tx, &i.id)?.filter(|p| p.status != Status::Draft) else { return fail(StatusCode::NOT_FOUND, "找不到这笔申请") };
+            let name = p.code().unwrap_or_default();
+            if p.version != i.version || p.seen() != i.seen { return fail(StatusCode::CONFLICT, format!("{name} 刚刚有更新，这一批都没有提交，请重新核对")); }
+            if let Err(e) = p.can_submit_to_department(&me) { return bad(format!("{name}：{e}")); }
+            let before = p.submission.as_ref().map(|s| format!("，上一次是 {}", s.label())).unwrap_or_default();
+            p.version += 1;
+            db::save(&tx, &p)?;
+            db::set_submission(&tx, &p.id, Some(id))?;
+            db::event(&tx, &p.id, &me.name, &format!("提交给 {} 第 {} 次{before}", r.department.label(), r.no))?;
+            done.push(db::payment(&tx, &p.id)?.context("保存后丢失")?);
+        }
+        db::audit(&tx, &me.email, &format!("提交给 {} 第 {} 次，共 {} 笔", r.department.label(), r.no, done.len()))?;
+        tx.commit()?;
+        Ok(Json(done))
     }).await
 }
 

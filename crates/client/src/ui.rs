@@ -65,6 +65,10 @@ pub struct App {
     pub local: crate::local::Manager,
     /// 等待二次确认的“标记为已报销”。
     confirm_paid: Option<Vec<Payment>>,
+    /// 等待选择部门的一批申请。
+    confirm_send: Option<(Vec<Payment>, Option<Department>)>,
+    /// 各部门已提交的次数；还没和服务器同步过时为空。
+    submitted: Vec<DepartmentCount>,
     paid_changed: bool,
     /// 正在审核的申请，以及打开时（或上次确认核对时）的内容标识。
     pub reviewed: Option<(String, String)>,
@@ -117,7 +121,7 @@ impl App {
             confirm_purge: false,
             #[cfg(any(windows, target_os = "macos"))]
             local,
-            confirm_paid: None, paid_changed: false, reviewed: None, broken: HashSet::new(), paid_checked: false, budget, categories, budget_edit: None, ai_help: false, prefs, new_open: false, tour: None,
+            confirm_paid: None, confirm_send: None, submitted: vec![], paid_changed: false, reviewed: None, broken: HashSet::new(), paid_checked: false, budget, categories, budget_edit: None, ai_help: false, prefs, new_open: false, tour: None,
             logo: team_logo(ctx),
             emblem: texture(ctx, "emblem", include_bytes!("../assets/team-emblem.png"), 256),
         };
@@ -135,6 +139,7 @@ impl App {
         self.toasts.push((text, error, Instant::now()));
     }
     pub fn ask_paid(&mut self, list: &[Payment]) { self.confirm_paid = Some(list.to_vec()); self.paid_checked = false; self.paid_changed = false; }
+    pub fn ask_send(&mut self, list: &[Payment]) { self.confirm_send = Some((list.to_vec(), None)); self.paid_changed = false; }
     pub fn is_finance(&self) -> bool { self.me.as_ref().is_some_and(|m| m.is_finance) }
     pub fn is_sysadmin(&self) -> bool { self.me.as_ref().is_some_and(|m| m.is_sysadmin) }
     pub fn my_id(&self) -> i64 { self.me.as_ref().map(|m| m.id).unwrap_or(-1) }
@@ -234,7 +239,8 @@ impl App {
                 }
                 #[cfg(target_os = "macos")]
                 Msg::RestoreReview(lines) => self.local.review=Some(lines),
-                Msg::Synced { me, fx_alert, backup_alert, today_rate, budget, categories, min_client, server_version } => {
+                Msg::Synced { me, fx_alert, backup_alert, today_rate, budget, submitted, categories, min_client, server_version } => {
+                    self.submitted = submitted;
                     self.server_version = server_version;
                     self.outdated = older_than(env!("CARGO_PKG_VERSION"), &min_client).then_some(min_client);
                     self.budget = budget;
@@ -247,6 +253,7 @@ impl App {
                     self.offline = None;
                     self.last_sync = Some(chrono::Local::now());
                 }
+                Msg::SentTo(ids) => if self.page == Page::Export { self.export_status = Status::Sent; self.picked = ids.into_iter().collect(); },
                 Msg::Acted(id, seen) => if self.reviewed.as_ref().is_some_and(|r| r.0 == id) { self.reviewed = Some((id, seen)); },
                 Msg::Admin(i, done) => self.admin.received(i, done),
                 Msg::TwoFactor(r) => self.admin.two_factor(r),
@@ -475,7 +482,7 @@ impl App {
                     ui.add(Label::new(muted(sub)).truncate().selectable(false));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    status_chip(ui, p.status, &p.status.show());
+                    { let chip = status_chip(ui, p.stage(), &p.stage().show()); if let Some(s) = &p.submission { chip.on_hover_text(tr(&s.label())); } }
                     if p.rate_source == RateSource::Fallback { chip(ui, "Fallback", pal().amber, pal().amber_soft).on_hover_text(tr_record(&p.rate_note)); }
                     ui.with_layout(Layout::top_down(Align::Max), |ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
@@ -505,13 +512,13 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if ui.selectable_label(self.filter.is_none(), if review { t!("待我处理") } else { t!("全部") }).clicked() { self.filter = None; }
             for s in Status::ALL {
-                let n = scope.iter().filter(|x| x.0.status == *s).count();
+                let n = scope.iter().filter(|x| x.0.stage() == *s).count();
                 if n > 0 && ui.selectable_label(self.filter == Some(*s), format!("{} {n}", s.show())).clicked() { self.filter = Some(*s); }
             }
         });
         ui.add_space(6.0);
         let q = self.search.trim().to_lowercase();
-        let shown: Vec<_> = scope.into_iter().filter(|(p, _)| match self.filter { Some(s) => p.status == s, None => !review || waiting(p.status) })
+        let shown: Vec<_> = scope.into_iter().filter(|(p, _)| match self.filter { Some(s) => p.stage() == s, None => !review || waiting(p.status) })
             .filter(|(p, _)| q.is_empty() || format!("{} {} {} {}", p.code().unwrap_or_default(), p.owner_name, p.note, p.products.iter().map(|x| x.title.as_str()).collect::<String>()).to_lowercase().contains(&q)).collect();
         if shown.is_empty() {
             ui.vertical_centered(|ui| {
@@ -529,11 +536,11 @@ impl App {
     fn export_page(&mut self, ui: &mut Ui) {
         ui.label(strong(t!("导出报账"), 24.0));
         ui.horizontal(|ui| {
-            for s in [Status::Approved, Status::Paid] {
+            for s in [Status::Approved, Status::Sent, Status::Paid] {
                 if ui.selectable_label(self.export_status == s, s.show()).clicked() { self.export_status = s; self.picked.clear(); }
             }
         });
-        let mut ps: Vec<Payment> = self.list.iter().map(|x| &x.0).filter(|p| p.status == self.export_status).cloned().collect();
+        let mut ps: Vec<Payment> = self.list.iter().map(|x| &x.0).filter(|p| p.stage() == self.export_status).cloned().collect();
         ps.sort_by_key(|p| p.seq);
         self.picked.retain(|id| ps.iter().any(|p| p.id == *id));
         let chosen: Vec<&Payment> = ps.iter().filter(|p| self.picked.contains(&p.id)).collect();
@@ -551,17 +558,30 @@ impl App {
                         if primary(ui, &with(icon::FILE_XLS, t!("导出 Excel + FO 表"))).clicked() {
                             if let Some(dir) = rfd::FileDialog::new().set_title(t!("选择导出位置")).pick_folder() { self.send(Cmd::Export { ids: ids.clone(), dir, evidence: self.export_evidence }); }
                         }
-                        if self.export_status == Status::Approved && ui.button(with(icon::HAND_COINS, t!("标记为已报销…"))).clicked() { let list: Vec<Payment> = chosen.iter().map(|p| (*p).clone()).collect(); self.ask_paid(&list); }
+                        let list = || chosen.iter().map(|p| (*p).clone()).collect::<Vec<Payment>>();
+                        if self.export_status == Status::Sent && ui.button(with(icon::HAND_COINS, t!("标记为已报销…"))).clicked() { self.ask_paid(&list()); }
+                        if self.export_status != Status::Paid && ui.button(with(icon::BUILDINGS, if self.export_status == Status::Sent { t!("重新提交…") } else { t!("提交给部门…") })).clicked() { self.ask_send(&list()); }
                     });
                     ui.checkbox(&mut self.export_evidence, t!("附上凭证 PDF"));
                 });
             });
+            if self.export_status == Status::Approved { ui.label(muted(t!("先提交给部门再导出，文件夹和 Excel 会写明部门和第几次提交。"))); }
             if fallback > 0 { notice(ui, &t!("所选申请中有 {fallback} 笔使用 Fallback 汇率 1.13。可先在“团队设定”补录当日汇率；已通过的申请需退回后重新提交才会更新。"), pal().amber, pal().amber_soft); }
         });
+        // 点一下选中同一次提交的全部申请，方便整批导出或标记。
+        let mut batches: Vec<&Submission> = vec![];
+        for s in ps.iter().filter_map(|p| p.submission.as_ref()) { if !batches.iter().any(|b| (b.department, b.no) == (s.department, s.no)) { batches.push(s); } }
+        batches.sort_by_key(|s| (s.department.code(), -s.no));
+        if !batches.is_empty() {
+            ScrollArea::vertical().id_salt("batches").max_height(76.0).show(ui, |ui| ui.horizontal_wrapped(|ui| for b in batches {
+                let of: BTreeSet<String> = ps.iter().filter(|p| p.submission.as_ref().is_some_and(|s| (s.department, s.no) == (b.department, b.no))).map(|p| p.id.clone()).collect();
+                if ui.selectable_label(self.picked == of, tr(&b.label())).on_hover_text(format!("{} · {}", b.actor, b.at)).clicked() { self.picked = of; }
+            }));
+        }
         let mut all = !ps.is_empty() && ids.len() == ps.len();
         if ui.checkbox(&mut all, t!("全选")).changed() { self.picked = if all { ps.iter().map(|p| p.id.clone()).collect() } else { BTreeSet::new() }; }
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            Grid::new("export").striped(true).num_columns(6).spacing(vec2(18.0, 10.0)).show(ui, |ui| {
+            Grid::new("export").striped(true).num_columns(7).spacing(vec2(18.0, 10.0)).show(ui, |ui| {
                 for p in &ps {
                     let mut on = self.picked.contains(&p.id);
                     if ui.checkbox(&mut on, p.code().unwrap_or_default()).changed() { if on { self.picked.insert(p.id.clone()); } else { self.picked.remove(&p.id); } }
@@ -570,6 +590,7 @@ impl App {
                     ui.label(format!("{} {}", p.currency.display_code(), money(p.total())));
                     ui.label(strong(format!("HK$ {}", money(p.total_hkd(p.rate).unwrap_or_default())), 14.0));
                     if p.rate_source == RateSource::Fallback { chip(ui, "Fallback", pal().amber, pal().amber_soft); } else { ui.label(""); }
+                    ui.label(p.submission.as_ref().map(|s| tr(&s.label())).unwrap_or_default());
                     ui.end_row();
                 }
             });
@@ -640,7 +661,7 @@ impl App {
                 status_chip(ui, *st, &t!("{}  {n} 笔  {}", st.show(), hk(*v)));
             }
         });
-        let open: Vec<_> = self.list.iter().filter(|(p, _)| s.stages.iter().any(|x| x.0 == p.status) && since.is_none_or(|d| p.txn_date >= d)).cloned().collect();
+        let open: Vec<_> = self.list.iter().filter(|(p, _)| s.stages.iter().any(|x| x.0 == p.stage()) && since.is_none_or(|d| p.txn_date >= d)).cloned().collect();
         if open.is_empty() { ui.label(muted(t!("目前没有在途账单。"))); }
         for (p, d) in &open { self.row(ui, p, *d, true); }
     }
@@ -763,7 +784,7 @@ impl App {
         }
         if let Some(listed) = self.confirm_paid.clone() {
             // 列出后又有变化：更新列表、取消勾选，让财务重新核对，不能带着旧的确认继续。
-            let now: Vec<Payment> = self.list.iter().map(|x| &x.0).filter(|p| p.status == Status::Approved && listed.iter().any(|l| l.id == p.id)).cloned().collect();
+            let now: Vec<Payment> = self.list.iter().map(|x| &x.0).filter(|p| p.stage() == Status::Sent && listed.iter().any(|l| l.id == p.id)).cloned().collect();
             let same = now.len() == listed.len() && listed.iter().all(|l| now.iter().any(|p| p.seen() == l.seen() && p.id == l.id));
             if !same {
                 self.paid_checked = false;
@@ -796,6 +817,46 @@ impl App {
             });
             if ok && same { self.send(Cmd::MarkPaid(ps.iter().map(|p| (p.id.clone(), p.version, p.seen())).collect())); }
             if ok || cancel || r.should_close() { self.confirm_paid = None; }
+        }
+        if let Some((listed, mut to)) = self.confirm_send.clone() {
+            let now: Vec<Payment> = self.list.iter().map(|x| &x.0).filter(|p| p.status == Status::Approved && listed.iter().any(|l| l.id == p.id)).cloned().collect();
+            let same = now.len() == listed.len() && listed.iter().all(|l| now.iter().any(|p| p.seen() == l.seen() && p.id == l.id));
+            // 列出后又有变化：重新选一次部门，等于重新核对。
+            if !same { to = None; self.paid_changed = true; }
+            let total: Decimal = now.iter().filter_map(|p| p.total_hkd(p.rate)).sum();
+            let again = now.iter().filter(|p| p.submission.is_some()).count();
+            let next = to.and_then(|d| self.submitted.iter().find(|x| x.department == d)).map(|x| x.last + 1);
+            let (mut ok, mut cancel) = (false, now.is_empty());
+            let r = Modal::new("send".into()).frame(dialog()).show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(strong(t!("将 {} 笔提交给哪个部门？", now.len()), 18.0));
+                ui.label(strong(format!("HK$ {}", money(total)), 24.0));
+                ScrollArea::vertical().max_height(200.0).show(ui, |ui| for p in &now {
+                    ui.horizontal(|ui| {
+                        ui.label(p.code().unwrap_or_default());
+                        ui.label(muted(&p.owner_name));
+                        if let Some(s) = &p.submission { ui.label(muted(tr(&s.label()))); }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(format!("HK$ {}", money(p.total_hkd(p.rate).unwrap_or_default()))));
+                    });
+                });
+                if self.paid_changed { notice(ui, t!("列表刚刚有更新，请重新核对。"), pal().red, pal().red_soft); }
+                if again > 0 { notice(ui, &t!("其中 {again} 笔已经提交过。再次提交会算新的一次，以前的记录保留。"), pal().amber, pal().amber_soft); }
+                if self.submitted.is_empty() { notice(ui, t!("还没有取得提交次数，请连接服务器后再试；服务器也需要更新到新版本。"), pal().amber, pal().amber_soft); }
+                ui.horizontal(|ui| {
+                    ui.label(t!("提交给"));
+                    for x in &self.submitted { ui.selectable_value(&mut to, Some(x.department), strong(x.department.label(), 16.0)); }
+                });
+                if let (Some(d), Some(n)) = (to, next) { ui.label(strong(t!("这是第 {n} 次提交给 {}", d.label()), 15.0)); }
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(next.is_some(), |ui| ok = primary(ui, &with(icon::BUILDINGS, t!("确认提交"))).clicked());
+                    cancel |= ui.button(t!("取消")).clicked();
+                });
+            });
+            self.confirm_send = Some((now.clone(), to));
+            if let (true, true, Some(department), Some(no)) = (ok, same, to, next) {
+                self.send(Cmd::SubmitTo(SubmitRequest { department, no, items: now.iter().map(|p| SubmitItem { id: p.id.clone(), version: p.version, seen: p.seen() }).collect() }));
+            }
+            if ok || cancel || r.should_close() { self.confirm_send = None; }
         }
         if let Some((mut text, mut since)) = self.budget_edit.clone() {
             let (mut save, mut cancel) = (false, false);
