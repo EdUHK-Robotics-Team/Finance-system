@@ -19,6 +19,25 @@
 - [开发指南](docs/开发指南.md) · [分支管理与版本发布](docs/分支管理.md)；开发约定见 [AGENTS.md](AGENTS.md)
 - [安全说明](docs/安全说明.md) · [报告漏洞](SECURITY.md)（请不要在公开 Issue 里描述漏洞）
 
+## macOS 一键安装
+
+1. 保存工作并退出 Finance。打开 [Releases](https://github.com/EdUHK-Robotics-Team/Finance-system/releases)，选团队通知的版本。标有 **Pre-release** 的是测试版。
+2. 从该版本的「macOS 一键安装」复制整行到终端运行。命令会先核对脚本摘要，再安装对应版本并尝试启动。无需 sudo、Homebrew 或 Rust。
+3. 如果想拖拽安装，或旧版没有一键安装命令，下载同一页的 `.dmg` 即可。
+
+默认装到「应用程序」，没有写入权限时首次安装会放到用户自己的「应用程序」。安装器不更改系统安全设置。应用尚未经过 Apple 公证，首次打开仍可能需要按 [Apple 的说明](https://support.apple.com/zh-cn/102445) 确认。来源或校验有问题时请停止安装。
+
+从发布页下载并检查 `install.sh` 后，也可在脚本所在目录运行以下命令。
+
+| 选择 | 命令 |
+| --- | --- |
+| 下载脚本的这个版本 | `sh install.sh` |
+| 最新正式版 | `sh install.sh --stable` |
+| 包含预发布版，选最高版本 | `sh install.sh --prerelease` |
+| 指定已发布的标签 | `sh install.sh --version v0.3.0-rc.8`（示例，换成实际标签） |
+
+可追加 `--user` 只装到 `~/Applications`，或 `--no-open` 安装后不启动。首次安装请确认版本与团队服务器兼容。后续升级优先用客户端内的更新功能，它会检查服务器的版本。
+
 ## 开发
 
 ```sh
@@ -38,7 +57,7 @@ cargo run -p finance-client
 - Windows：在 Linux 上运行 `packaging/build-msi.sh <放 exe 的文件夹>` 生成 MSI，需要 `apt install wixl msitools imagemagick`（Debian 13）。界面和文件清单在 `packaging/windows/`
 - 全部平台：推送 `v0.2.0` 这样的版本号标签后，由 GitHub 的 `release` 工作流检查并生成草稿 Release。编译时设置 `FINANCE_SERVER_URL` 可预填服务器地址。
 
-安装包没有购买代码签名证书。首次打开时，macOS 需要在“系统设置 → 隐私与安全性”中允许，Windows 需要在 SmartScreen 中选择“仍要运行”。
+安装包没有购买代码签名证书。首次打开时，macOS 可能需要在“系统设置 → 隐私与安全性”中允许，Windows 需要在 SmartScreen 中选择“仍要运行”。
 
 ## 许可
 

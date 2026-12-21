@@ -29,6 +29,7 @@ cat > "$A/Contents/Info.plist" <<X
 <key>CFBundleExecutable</key><string>eduhk-finance</string>
 <key>CFBundleIconFile</key><string>icon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>FinanceVersion</key><string>$VER</string>
 <key>CFBundleShortVersionString</key><string>$NUM</string>
 <key>CFBundleVersion</key><string>$NUM</string>
 <key>LSMinimumSystemVersion</key><string>11.0</string>
