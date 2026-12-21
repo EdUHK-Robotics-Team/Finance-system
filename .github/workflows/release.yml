@@ -175,21 +175,21 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with: { pattern: "pkg-*", path: files, merge-multiple: true }
+      - uses: actions/checkout@v7
+        with:
+          path: source
+          persist-credentials: false
+          sparse-checkout: README.md
+          sparse-checkout-cone-mode: false
       - name: 建立草稿 Release
         run: |
+          # 从本次标签的 README 取同一段说明，避免更新命令时遗漏发布页。
+          sed -n '/^<!-- macos-install:start -->$/,/^<!-- macos-install:end -->$/p' source/README.md > install-block.md
+          test "$(tail -1 install-block.md)" = '<!-- macos-install:end -->'
+          sed '1d;$d' install-block.md > install-notes.md
+          grep -q '^curl .* | sh -s -- --prerelease$' install-notes.md
           cd files
           sha256sum -- * > SHA256SUMS.txt
           PRE=""
           case "$GITHUB_REF_NAME" in *-*) PRE="--prerelease" ;; esac
-          # 预发布标签不能走 latest。执行前先核对这份脚本的摘要，下载中断时不会运行残缺脚本。
-          url="https://github.com/$GH_REPO/releases/download/$GITHUB_REF_NAME/install.sh"
-          hash=$(sha256sum install.sh | cut -d' ' -f1)
-          {
-            echo '### macOS 一键安装'
-            echo '退出已打开的 Finance，复制下方整行到终端。仅从本仓库获取命令，也可下载 DMG 手动安装。首次打开仍可能出现 macOS 安全提示。'
-            echo
-            echo '```sh'
-            printf '%s\n' "(f=\$(mktemp) && trap 'rm -f \"\$f\"' EXIT && curl -qfsSL --proto '=https' '$url' -o \"\$f\" && echo '$hash  '\"\$f\" | shasum -a 256 -c - && /bin/sh \"\$f\")"
-            echo '```'
-          } > ../install-notes.md
           gh release create "$GITHUB_REF_NAME" --draft $PRE --verify-tag --generate-notes --notes-file ../install-notes.md --title "$GITHUB_REF_NAME" -- *
