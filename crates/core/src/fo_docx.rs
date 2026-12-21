@@ -6,6 +6,9 @@ use std::io::{Cursor, Read, Write};
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 const TEMPLATE: &[u8] = include_bytes!("../assets/FO_Attachment.docx");
+/// 模板第一栏只够写一两位数字，放不下完整编号，从同属 Particulars 的说明栏匀出宽度；表格总宽不变。
+const GRID: &str = r#"<w:gridCol w:w="585"/><w:gridCol w:w="1135"/><w:gridCol w:w="5386"/>"#;
+const WIDE_GRID: &str = r#"<w:gridCol w:w="2250"/><w:gridCol w:w="1135"/><w:gridCol w:w="3721"/>"#;
 const EMPTY_RUN_END: &str = "</w:r></w:p></w:tc>";
 
 fn esc(s: &str) -> String {
@@ -38,6 +41,9 @@ pub fn export(payments: &[Payment]) -> Result<Vec<u8>> {
     let mut zin = ZipArchive::new(Cursor::new(TEMPLATE))?;
     let mut doc = String::new();
     zin.by_name("word/document.xml")?.read_to_string(&mut doc)?;
+    ensure!(doc.contains(GRID), "FO 模板栏宽已改变");
+    // 只换第一处；后面那处是模板自带的修订记录。
+    let doc = doc.replacen(GRID, WIDE_GRID, 1);
 
     let starts: Vec<usize> = doc.match_indices("<w:tr").filter(|(i, _)| matches!(doc.as_bytes()[i + 5], b' ' | b'>')).map(|(i, _)| i).collect();
     ensure!(starts.len() == 37, "FO 模板行数不符");
@@ -46,14 +52,14 @@ pub fn export(payments: &[Payment]) -> Result<Vec<u8>> {
 
     let mut body: Vec<[Option<String>; 8]> = vec![];
     let mut total = Decimal::ZERO;
-    for (i, p) in payments.iter().enumerate() {
+    for p in payments {
         let Some(rate) = p.rate else { bail!("{} 还没有锁定汇率，不能导出", p.title()) };
         for (j, l) in p.lines(Some(rate)).into_iter().enumerate() {
             let hkd = l.hkd.unwrap_or_default();
             total += hkd;
             let (d, c) = dollars_cents(hkd);
             body.push([
-                (j == 0).then(|| (i + 1).to_string()), Some(l.code.clone()), Some(l.description()),
+                (j == 0).then(|| p.code().unwrap_or_default()), Some(l.code.clone()), Some(l.description()),
                 Some(p.currency.display_code().into()), Some(money(l.amount)), Some(rate.normalize().to_string()), Some(d), Some(c),
             ]);
         }
