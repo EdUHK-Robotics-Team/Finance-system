@@ -9,9 +9,17 @@
 | 已能操作 Mac、查看窗口并保存图片 | 可只装 Skill，让 AI 按队伍的步骤取图 |
 | 支持本地 stdio MCP，能接收图片 | 安装 MCP。可搭配 Skill，也可以直接使用下方提示词 |
 
-打开 Mac 的「iPhone 镜像」，由本人完成验证。保持 iPhone 在附近并锁屏，确认 Mac 能看到手机画面。MCP 需要 macOS 15 或更高版本和 Xcode Command Line Tools。首次使用请先打开无敏感内容的页面。
+打开 Mac 的「iPhone 镜像」，由本人完成验证。保持 iPhone 在附近并锁屏，确认 Mac 能看到手机画面。MCP 需要 macOS 15 或更高版本。首次使用请先打开无敏感内容的页面。
 
-在终端进入与本说明同级、含 `setup.sh` 的目录。仓库内的路径是 `tools/receipts-mac`。按上表选用以下命令。
+### 直接安装 MCP（推荐）
+
+1. 从 [GitHub Releases](https://github.com/EdUHK-Robotics-Team/Finance-system/releases) 下载 `EdUHK-Finance-MCP_版本号_macOS_universal.zip`。通用版包含 Apple 芯片和 Intel 两种架构，无需 Xcode 或管理员权限。
+2. 核对来源及发布页的 `SHA256SUMS.txt`，完整解压，双击 **Install MCP.command**。工具尚未获 Apple 公证，若系统提示风险请先查阅 [Apple 说明](https://support.apple.com/zh-cn/102445)。不要关闭系统保护。
+3. 在 AI 客户端添加本地 stdio 服务器 `iphone-receipts`，命令用安装器输出的完整路径，参数留空。也可以合并安装目录里的 `codex.toml` 或 `mcp.json` 配置片段。安装器不会更改客户端配置或系统权限。
+
+### 可选安装 Skill 或从源码编译
+
+在终端进入解压后含 `setup.sh` 的目录。仓库内的路径是 `tools/receipts-mac`。源码编译需要 Xcode Command Line Tools，已安装通用版可跳过编译。
 
 ```sh
 bash setup.sh skill   # 为 Codex 安装操作说明
@@ -19,7 +27,7 @@ bash setup.sh mcp     # 编译本机工具并生成配置示例
 ```
 
 - **Skill** 安装后新开对话，输入 `$iphone-receipts`。安装说明本身不会授予电脑操作权限。
-- **MCP** 在客户端添加本地服务器 `iphone-receipts`。复制安装脚本输出的 Codex TOML 或其他客户端的 JSON 配置，保留原有配置，参数先留空。重启客户端，用 `mirror_status` 检查权限，再用 `mirror_view` 查看当前画面。
+- **MCP** 源码安装也按上面第 3 步配置。重启客户端，用 `mirror_status` 检查权限，再用 `mirror_view` 查看当前画面。
 - 若 `screenAccess` 为 false，在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」检查**实际启动 MCP 的应用**。原生电脑操作工具可能另有授权。本人授权后重启该应用再试。
 
 默认由你翻页，MCP 只查看、保存和配对。需要由 AI 导航时，先读 [控制模式和限制](iphone-receipts/references/control.md)。工具只在本机运行，镜像内容或识别文字可能随对话发送给 AI 服务。请先收起通知，只打开本次所需页面。
