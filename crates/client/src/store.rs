@@ -387,6 +387,8 @@ impl Store {
         if let Some((old, _)) = self.payment(id)? {
             let mut p = Payment::new(uuid::Uuid::new_v4().to_string(), old.kind, old.txn_date);
             p.copy_editable_from(&old);
+            // 副本没有批准记录。仍当采购的话，已填的运费和优惠会被当作“还没付款”清掉。
+            if old.purchase_approved { p.kind = Kind::Reimburse; }
             p.note = format!("[冲突副本] {}", p.note);
             p.owner_id = old.owner_id;
             p.owner_name = old.owner_name;
@@ -577,6 +579,17 @@ mod tests {
         assert_eq!(s.destroy(Outstanding {drafts: 2, images: 2}).unwrap(), None);
         assert_eq!(std::fs::read_dir(&b).unwrap().count(), 1, "只删自己的文件");
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn conflict_copy_of_an_approved_purchase_keeps_payment_details() {
+        let s = store();
+        let mut e = p();
+        (e.kind, e.purchase_approved, e.delivery_fee) = (Kind::Purchase, true, 8.into());
+        s.save_local(&e).unwrap();
+        s.fork("a").unwrap();
+        let mut copy = s.payments().unwrap().remove(0).0;
+        copy.tidy();
+        assert_eq!((copy.kind, copy.delivery_fee), (Kind::Reimburse, 8.into()), "副本上传时运费不能被当作未批准的采购清掉");
     }
     #[test]
     fn newer_server_version_never_overwrites_unsent_edits() {

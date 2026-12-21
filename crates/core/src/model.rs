@@ -416,12 +416,30 @@ impl Payment {
     /// 卡号只留后四位；不是信用卡付款就清空，避免带着上一笔的卡号。
     pub fn tidy_card(&mut self) { self.card_no = if self.pay_method == PayMethod::Card { last4(&self.card_no) } else { String::new() }; }
 
-    /// 可编辑内容是否相同，忽略服务器保存时去掉的首尾空格和多余的卡号。
+    /// 采购还没获批：钱没有付，所以没有付款方式、交易日期、运费、优惠和凭证。获批后才填写。
+    pub fn before_purchase(&self) -> bool { self.kind == Kind::Purchase && !self.purchase_approved }
+
+    /// 保存前去掉不该有的内容。
+    pub fn tidy(&mut self) {
+        self.tidy_card();
+        if self.before_purchase() { (self.delivery_fee, self.adjustment) = (Decimal::ZERO, Decimal::ZERO); }
+    }
+
+    /// 采购获批前没有交易日期，先用首次提交当天，编号和预估汇率都以它为准；取得编号后不再自动改变。
+    pub fn date_purchase(&mut self, today: NaiveDate) {
+        if self.before_purchase() && self.seq.is_none() && self.txn_date != today {
+            self.txn_date = today;
+            (self.rate, self.rate_source, self.rate_note) = (None, RateSource::Pending, String::new());
+        }
+    }
+
+    /// 可编辑内容是否相同，忽略服务器保存时去掉的首尾空格、多余的卡号等。
     pub fn same_content(&self, other: &Payment) -> bool {
         let norm = |x: &Payment| {
             let mut p = Payment::new(String::new(), x.kind, x.txn_date);
             p.copy_editable_from(x);
-            p.tidy_card();
+            p.purchase_approved = x.purchase_approved;
+            p.tidy();
             for s in [&mut p.platform_other, &mut p.note].into_iter()
                 .chain(p.products.iter_mut().flat_map(|q| [&mut q.title, &mut q.url].into_iter().chain(q.skus.iter_mut().map(|k| &mut k.url)))) {
                 *s = s.trim().to_string();
@@ -441,6 +459,7 @@ impl Payment {
     }
 
     pub fn pay_label(&self) -> String {
+        if self.before_purchase() { return "尚未付款".into(); }
         if self.pay_method == PayMethod::Card { format!("信用卡 {}", last4(&self.card_no)) } else { self.pay_method.label().into() }
     }
 
@@ -542,10 +561,10 @@ impl Payment {
         if self.platform == Platform::Other && self.platform_other.trim().is_empty() {
             e.push("请注明“其他”购买平台的名称".into());
         }
-        if self.pay_method == PayMethod::Card && last4(&self.card_no).len() != 4 {
+        if !self.before_purchase() && self.pay_method == PayMethod::Card && last4(&self.card_no).len() != 4 {
             e.push("信用卡支付需要注明卡号后四位".into());
         }
-        if self.txn_date > today && (self.kind == Kind::Reimburse || self.purchase_approved) {
+        if self.txn_date > today && !self.before_purchase() {
             e.push("交易日期不能晚于今天".into());
         }
         if self.products.is_empty() {
@@ -574,9 +593,10 @@ impl Payment {
                 if s.qty == 0 {
                     e.push(format!("{at}：数量必须大于 0"));
                 }
+                let amount = if self.before_purchase() { "预计金额" } else { "实付金额" };
                 match s.unit_price {
-                    None => e.push(format!("{at}：未填写实付金额（赠品请填 0）")),
-                    Some(p) if p < Decimal::ZERO => e.push(format!("{at}：实付金额不能为负数")),
+                    None => e.push(format!("{at}：未填写{amount}（赠品请填 0）")),
+                    Some(p) if p < Decimal::ZERO => e.push(format!("{at}：{amount}不能为负数")),
                     _ => {}
                 }
             }
@@ -624,7 +644,7 @@ impl Payment {
         };
         match (action, self.status) {
             (Action::Submit, Draft | Returned | AwaitingEvidence) => {
-                if self.kind == Kind::Purchase && !self.purchase_approved {
+                if self.before_purchase() {
                     Ok(Submitted)
                 } else if complete {
                     Ok(FinalReview)
@@ -1024,6 +1044,33 @@ mod tests {
         assert_eq!(p.next(Action::Submit, &user(1, false), ""), Ok(Status::Submitted));
         p.purchase_approved = true;
         assert_eq!(p.next(Action::Submit, &user(1, false), ""), Ok(Status::AwaitingEvidence));
+    }
+    #[test]
+    fn purchase_has_no_payment_details_until_approved() {
+        let today: NaiveDate = "2026-12-21".parse().unwrap();
+        let mut p = sample();
+        p.kind = Kind::Purchase;
+        (p.pay_method, p.adjustment, p.txn_date) = (PayMethod::Card, d("-1"), "2026-12-01".parse().unwrap());
+        assert!(p.problems(today).is_empty(), "还没付款，不问卡号：{:?}", p.problems(today));
+        assert_eq!(p.pay_label(), "尚未付款");
+        let old = p.clone();
+        p.tidy();
+        assert!(p.delivery_fee.is_zero() && p.adjustment.is_zero());
+        assert!(old.same_content(&p), "服务器去掉运费和优惠不算冲突");
+        (p.seq, p.rate, p.rate_source) = (None, Some(d("1.1")), RateSource::Hsbc);
+        p.date_purchase(today);
+        assert_eq!((p.txn_date, p.rate), (today, None), "日期变了，汇率要重新查");
+        p.seq = Some(9);
+        p.date_purchase("2026-12-25".parse().unwrap());
+        assert_eq!(p.txn_date, today, "取得编号后日期不再自动改变");
+
+        p.purchase_approved = true;
+        assert_eq!(p.problems(today).len(), 1, "批准后要填卡号");
+        let mut paid = p.clone();
+        paid.delivery_fee = d("8");
+        paid.tidy();
+        assert_eq!(paid.delivery_fee, d("8"));
+        assert!(!paid.same_content(&p), "批准后运费不同就是不同内容");
     }
     #[test]
     fn paid_amount_survives_any_quantity() {

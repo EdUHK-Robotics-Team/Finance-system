@@ -470,6 +470,8 @@ impl Worker {
         // 2. 上传凭证
         let pending = self.store.lock().unwrap().pending()?;
         for e in pending {
+            // 旧版本允许在采购获批前选图；服务器这时不收，先留在本机，批准后再传。
+            if self.store.lock().unwrap().payment(&e.payment)?.is_some_and(|(p, _)| p.before_purchase()) { continue; }
             let r = Api::check(api.req("PUT", &format!("/api/payments/{}/evidence/{}/{}", e.payment, e.kind.code(), e.id)).send_bytes(&e.jpeg));
             match r {
                 Ok(r) => {

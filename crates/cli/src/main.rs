@@ -10,6 +10,7 @@ use std::{io::Read, path::Path, time::Duration};
 
 const TEMPLATE: &str = include_str!("template.json");
 const TITLE_RULE: &str = "title 必须逐字照抄商品页上的完整标题：不缩写、不概括、不翻译、不改标点和空格";
+const BUY_FIRST: &str = "采购获批前还没有付款，请去掉 date、pay_method、card_no、delivery_fee、adjustment 和 evidence；获批并付款后再用 update 填写，date 和 pay_method 都要有。已经买了就用 reimburse";
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -33,9 +34,9 @@ struct Input {
     kind: Kind,
     platform: Platform,
     #[serde(default)] platform_other: String,
-    date: NaiveDate,
+    #[serde(default)] date: Option<NaiveDate>,
     currency: Currency,
-    pay_method: PayMethod,
+    #[serde(default)] pay_method: Option<PayMethod>,
     #[serde(default)] card_no: String,
     expected_total: Decimal,
     #[serde(default)] delivery_fee: Decimal,
@@ -57,8 +58,14 @@ fn read(file: &str) -> Result<String> {
 /// 解析并检查。返回付款内容与全部问题；标题不做任何改动。
 fn parse(text: &str) -> Result<(Payment, Vec<String>, EvidenceIn)> {
     let i: Input = serde_json::from_str(text).context("JSON 格式不正确，可用 template 查看样例")?;
-    let mut p = Payment::new(uuid::Uuid::new_v4().to_string(), i.kind, i.date);
+    let mut p = Payment::new(uuid::Uuid::new_v4().to_string(), i.kind, i.date.unwrap_or_else(today));
     let mut bad = vec![];
+    let e = &i.evidence;
+    // 采购获批前没有这几项；只要填了一项，就按获批并付款后的内容检查。
+    let bought = i.kind == Kind::Reimburse || i.date.is_some() || i.pay_method.is_some() || !i.card_no.is_empty() || !i.delivery_fee.is_zero() || !i.adjustment.is_zero()
+        || [&e.delivered, &e.payment, &e.photo].iter().any(|x| !x.is_empty());
+    p.purchase_approved = bought && i.kind == Kind::Purchase;
+    if bought && (i.date.is_none() || i.pay_method.is_none()) { bad.push(if p.purchase_approved { BUY_FIRST } else { "请填写付款日期 date 和付款方式 pay_method" }.into()); }
     for (n, x) in i.products.iter().enumerate() {
         let at = format!("商品 {}", n + 1);
         if !x.title_verbatim { bad.push(format!("{at}：请先确认标题是原文，再写 \"title_verbatim\": true。{TITLE_RULE}")); }
@@ -69,7 +76,7 @@ fn parse(text: &str) -> Result<(Payment, Vec<String>, EvidenceIn)> {
     p.platform = i.platform;
     p.platform_other = i.platform_other;
     p.currency = i.currency;
-    p.pay_method = i.pay_method;
+    if let Some(m) = i.pay_method { p.pay_method = m; }
     p.card_no = i.card_no;
     p.tidy_card();
     p.delivery_fee = i.delivery_fee;
@@ -95,16 +102,19 @@ fn parse(text: &str) -> Result<(Payment, Vec<String>, EvidenceIn)> {
     Ok((p, bad, i.evidence))
 }
 
+/// 采购获批前不需要凭证，不能让 AI 以为还缺图片。
+fn missing(p: &Payment) -> Vec<EvidenceKind> { if p.before_purchase() { vec![] } else { p.missing_evidence() } }
+
 fn view(p: &Payment) -> Value {
     json!({
         "id": p.id, "code": p.code(), "seq": p.seq, "status": p.status.code(), "status_label": p.status.label(), "kind": p.kind,
-        "platform": p.platform_label(), "date": p.txn_date, "currency": p.currency, "pay_method": p.pay_label(),
+        "platform": p.platform_label(), "date": (!p.before_purchase()).then_some(p.txn_date), "currency": p.currency, "pay_method": p.pay_label(),
         "products": p.products.iter().map(|x| json!({"title": x.title, "title_chars": x.title.chars().count(), "url": x.url,
             "skus": x.skus.iter().map(|s| json!({"spec": s.spec_text(), "qty": s.qty, "paid": s.paid()})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "delivery_fee": money(p.delivery_fee), "adjustment": money(p.adjustment), "total": round2(p.total()).to_string(),
         "rate": p.rate, "rate_note": p.rate_note, "total_hkd": p.total_hkd(p.rate).map(|d| d.to_string()),
         "fallback_rate": p.rate_source == RateSource::Fallback, "note": p.note, "category": p.category,
-        "missing_evidence": p.missing_evidence(), "problems": p.problems(today()).into_iter().chain(p.duplicate_evidence()).collect::<Vec<_>>(), "suggestions": p.suggestions(),
+        "missing_evidence": missing(p), "problems": p.problems(today()).into_iter().chain(p.duplicate_evidence()).collect::<Vec<_>>(), "suggestions": p.suggestions(),
         "last_event": p.events.last(),
     })
 }
@@ -195,6 +205,7 @@ fn run(args: &[&str]) -> Result<Value> {
             };
             let (mut p, problems, ev) = parse(&read(f)?)?;
             ensure!(problems.is_empty(), "没有保存，请先解决：\n{}", problems.join("\n"));
+            ensure!(old.is_some() || !p.purchase_approved, BUY_FIRST);
             let imgs = images(&[(EvidenceKind::Delivered, &ev.delivered), (EvidenceKind::Payment, &ev.payment), (EvidenceKind::Photo, &ev.photo)])?;
             let api = Api::open()?;
             if let Some(want) = &p.category {
@@ -204,7 +215,11 @@ fn run(args: &[&str]) -> Result<Value> {
             }
             if let Some(id) = old {
                 let mut cur = api.find(id)?;
+                ensure!(!p.purchase_approved || cur.purchase_approved, BUY_FIRST);
+                ensure!(!cur.purchase_approved || !p.before_purchase(), "这笔采购已获批，请填写实际的 date、pay_method、运费和优惠");
+                let date = if p.before_purchase() { cur.txn_date } else { p.txn_date };
                 cur.copy_editable_from(&p);
+                cur.txn_date = date;
                 p = cur;
             } else if !dup {
                 use sha2::{Digest, Sha256};
@@ -237,7 +252,7 @@ fn run(args: &[&str]) -> Result<Value> {
             let p = api.act(&p, Action::Submit)?;
             let next = match p.status {
                 Status::AwaitingEvidence => "已取得编号。用 evidence 补齐凭证后再 submit 一次",
-                Status::Submitted => "等待财务批准采购",
+                Status::Submitted => "等待财务批准采购。批准并付款后，用 update 填写实际的日期、付款方式、实付、运费和优惠，再用 evidence 补凭证并 submit",
                 _ => "等待财务最终审核",
             };
             Ok(json!({"payment": view(&p), "next": next}))
@@ -246,7 +261,7 @@ fn run(args: &[&str]) -> Result<Value> {
         ["delete", id] => { let api = Api::open()?; let p = api.find(id)?; Api::done::<()>(api.req("DELETE", &format!("/api/payments/{}", p.id)).call())?; Ok(json!({"deleted": p.id})) }
         ["show", id] => Ok(json!({"payment": view(&Api::open()?.find(id)?)})),
         ["list"] => Ok(json!({"payments": Api::open()?.mine()?.1.iter().map(|p| json!({"id": p.id, "code": p.code(), "status": p.status.code(), "status_label": p.status.label(), "date": p.txn_date,
-            "title": p.title(), "currency": p.currency, "total": p.total().to_string(), "missing_evidence": p.missing_evidence()})).collect::<Vec<_>>()})),
+            "title": p.title(), "currency": p.currency, "total": p.total().to_string(), "missing_evidence": missing(p)})).collect::<Vec<_>>()})),
         ["bom", f, rest @ ..] => {
             let n: u32 = match rest { [] => 1, [n] => n.parse().context("套数必须是整数")?, _ => bail!("用法：bom <文件> [套数]") };
             let name = Path::new(f).file_name().unwrap_or_default().to_string_lossy();
@@ -299,6 +314,21 @@ mod tests {
         v["products"][0]["title"] = odd.into();
         assert_eq!(parse(&v.to_string()).unwrap().0.products[0].title, odd);
         assert_eq!(p.total().to_string(), "20.50");
+    }
+    #[test]
+    fn purchase_leaves_out_payment_details() {
+        let mut v: Value = serde_json::from_str(TEMPLATE).unwrap();
+        v["kind"] = "purchase".into();
+        for k in ["date", "pay_method", "delivery_fee", "adjustment", "evidence"] { v.as_object_mut().unwrap().remove(k); }
+        v["expected_total"] = "12.50".into();
+        let (p, bad, _) = parse(&v.to_string()).unwrap();
+        assert!(bad.is_empty() && p.before_purchase() && view(&p)["missing_evidence"] == json!([]), "{bad:?}");
+        v["pay_method"] = "alipay".into();
+        assert!(parse(&v.to_string()).unwrap().1[0].contains("获批前"));
+        v["date"] = "2026-12-17".into();
+        let (p, bad, _) = parse(&v.to_string()).unwrap();
+        assert!(bad.is_empty() && p.purchase_approved, "获批后用 update 填写：{bad:?}");
+        assert!(with(|v| { v.as_object_mut().unwrap().remove("date"); })[0].contains("date"), "报销仍必须填日期");
     }
     #[test]
     fn rejects_unconfirmed_or_truncated_titles_and_wrong_totals() {
