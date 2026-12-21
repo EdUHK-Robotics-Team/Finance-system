@@ -107,7 +107,7 @@ fn missing(p: &Payment) -> Vec<EvidenceKind> { if p.before_purchase() { vec![] }
 
 fn view(p: &Payment) -> Value {
     json!({
-        "id": p.id, "code": p.code(), "seq": p.seq, "status": p.status.code(), "status_label": p.status.label(), "kind": p.kind,
+        "id": p.id, "code": p.code(), "seq": p.seq, "status": p.stage().code(), "status_label": p.stage().label(), "kind": p.kind,
         "platform": p.platform_label(), "date": (!p.before_purchase()).then_some(p.txn_date), "currency": p.currency, "pay_method": p.pay_label(),
         "products": p.products.iter().map(|x| json!({"title": x.title, "title_chars": x.title.chars().count(), "url": x.url,
             "skus": x.skus.iter().map(|s| json!({"spec": s.spec_text(), "qty": s.qty, "paid": s.paid()})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
@@ -260,7 +260,7 @@ fn run(args: &[&str]) -> Result<Value> {
         ["withdraw", id] => { let api = Api::open()?; let p = api.act(&api.find(id)?, Action::Withdraw)?; Ok(json!({"payment": view(&p)})) }
         ["delete", id] => { let api = Api::open()?; let p = api.find(id)?; Api::done::<()>(api.req("DELETE", &format!("/api/payments/{}", p.id)).call())?; Ok(json!({"deleted": p.id})) }
         ["show", id] => Ok(json!({"payment": view(&Api::open()?.find(id)?)})),
-        ["list"] => Ok(json!({"payments": Api::open()?.mine()?.1.iter().map(|p| json!({"id": p.id, "code": p.code(), "status": p.status.code(), "status_label": p.status.label(), "date": p.txn_date,
+        ["list"] => Ok(json!({"payments": Api::open()?.mine()?.1.iter().map(|p| json!({"id": p.id, "code": p.code(), "status": p.stage().code(), "status_label": p.stage().label(), "date": p.txn_date,
             "title": p.title(), "currency": p.currency, "total": p.total().to_string(), "missing_evidence": missing(p)})).collect::<Vec<_>>()})),
         ["bom", f, rest @ ..] => {
             let n: u32 = match rest { [] => 1, [n] => n.parse().context("套数必须是整数")?, _ => bail!("用法：bom <文件> [套数]") };

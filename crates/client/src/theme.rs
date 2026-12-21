@@ -128,6 +128,7 @@ pub fn status_icon(s: Status) -> &'static str {
         Status::Returned => icon::ARROW_U_UP_LEFT,
         Status::FinalReview => icon::MAGNIFYING_GLASS,
         Status::Approved => icon::CHECK_CIRCLE,
+        Status::Sent => icon::BUILDINGS,
         Status::Paid => icon::HAND_COINS,
         Status::Rejected => icon::X_CIRCLE,
     }
@@ -170,7 +171,7 @@ pub fn status_chip(ui: &mut Ui, s: Status, text: &str) -> Response {
 pub fn status_colors(s: Status) -> (Color32, Color32) {
     match s {
         Status::Draft => (pal().muted, pal().grey_soft),
-        Status::Submitted | Status::FinalReview => (pal().blue, pal().blue_soft),
+        Status::Submitted | Status::FinalReview | Status::Sent => (pal().blue, pal().blue_soft),
         Status::AwaitingEvidence | Status::Returned => (pal().amber, pal().amber_soft),
         Status::Approved | Status::Paid => (pal().good, pal().mint_soft),
         Status::Rejected => (pal().red, pal().red_soft),

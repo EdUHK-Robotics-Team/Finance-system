@@ -33,7 +33,7 @@ fn steps(finance: bool) -> Vec<Step> {
             Step { key: "review", page: Page::Review, title: t!("财务：审核申请"), lines: vec![
                 t!("绿色数字是待处理的笔数。"), t!("可以通过、退回或拒绝；退回和拒绝要写明原因。")] },
             Step { key: "export", page: Page::Export, title: t!("财务：导出报账"), lines: vec![
-                t!("勾选已通过的申请，一次导出 Excel、FO 表格和凭证 PDF。"), t!("钱到账后再标记为已报销，标记后不能撤销。")] },
+                t!("勾选已通过的申请，提交给 MIT 或 SES，系统会记录第几次。"), t!("提交后导出 Excel、FO 表格和凭证 PDF。"), t!("钱到账后再标记为已报销，标记后不能撤销。")] },
             Step { key: "team", page: Page::Team, title: t!("财务：预算与汇率"), lines: vec![
                 t!("在这里填写总预算、补录汇率。"), t!("预算看板会自动计算可用预算和各领域占比。")] },
         ]);

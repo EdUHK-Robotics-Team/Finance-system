@@ -107,6 +107,10 @@ fn pay(v: Value) -> Payment { serde_json::from_value(v).unwrap() }
 fn act(s: &Server, t: &str, p: &Payment, a: Action, note: &str) -> (u16, Value) {
     req(s, t, "POST", &format!("/api/payments/{}/action", p.id), Some(json!(ActionRequest { action: a, note: note.into(), version: p.version, seen: Some(p.seen()), rate: None })))
 }
+fn send(s: &Server, t: &str, department: Department, no: i64, ps: &[&Payment]) -> (u16, Value) {
+    let items = ps.iter().map(|p| SubmitItem { id: p.id.clone(), version: p.version, seen: p.seen() }).collect();
+    req(s, t, "POST", "/api/submissions", Some(json!(SubmitRequest { department, no, items })))
+}
 fn today() -> chrono::NaiveDate { chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap()).date_naive() }
 fn ago(days: i64) -> chrono::NaiveDate { today() - chrono::Duration::days(days) }
 fn draft(kind: Kind) -> Payment {
@@ -214,7 +218,14 @@ fn full_workflow() {
     let p = pay(act(&s, &fin, &p, Action::Approve, "").1);
     assert_eq!(p.status, Status::Approved);
     assert_eq!(upload(&s, &ste, &p, EvidenceKind::Photo, &jpg(3)).0, 422, "通过后凭证冻结");
+    assert!(act(&s, &fin, &p, Action::MarkPaid, "").1["error"].as_str().unwrap().contains("部门"));
+    assert_eq!(send(&s, &ste, Department::Mit, 1, &[&p]).0, 403);
+    assert_eq!(send(&s, &fin, Department::Mit, 2, &[&p]).0, 409, "次数由服务器核对");
+    let p = pay(send(&s, &fin, Department::Mit, 1, &[&p]).1[0].clone());
+    assert_eq!((p.stage(), p.submission.as_ref().unwrap().label().as_str()), (Status::Sent, "MIT 第 1 次"));
     let p = pay(act(&s, &fin, &p, Action::MarkPaid, "").1);
+    assert_eq!(send(&s, &fin, Department::Mit, 2, &[&p]).0, 422, "已报销的不能再提交");
+    assert!(p.submission.is_some(), "报销后仍看得到交给了哪个部门");
     assert_eq!(p.status, Status::Paid);
 
     // 美元没有汇率时不能套用 1.13
@@ -262,6 +273,26 @@ fn full_workflow() {
     let o = pay(act(&s, &fin, &o, Action::Submit, "").1);
     let o = pay(act(&s, &fin, &o, Action::Approve, "").1);
     assert_eq!(o.status, Status::Approved);
+    // 每个部门各自计数；一批里有一笔对不上就都不提交，也不占用次数
+    assert_eq!(send(&s, &fin, Department::Ses, 1, &[&o, &p]).0, 422);
+    let mut stale_o = o.clone();
+    stale_o.version -= 1;
+    assert_eq!(send(&s, &fin, Department::Ses, 1, &[&stale_o]).0, 409);
+    let r = sync(&fin, 0);
+    assert_eq!(r.submitted, [DepartmentCount { department: Department::Mit, last: 1 }, DepartmentCount { department: Department::Ses, last: 0 }]);
+    assert!(sync(&ste, 0).submitted.is_empty(), "次数只给财务看");
+    assert_eq!(r.payments.iter().find(|x| x.id == o.id).unwrap().stage(), Status::Approved);
+    let o = pay(send(&s, &fin, Department::Ses, 1, &[&o]).1[0].clone());
+    // 选错部门可以再交，以前的记录保留；退回修改后要重新提交
+    let o = pay(send(&s, &fin, Department::Mit, 2, &[&o]).1[0].clone());
+    assert_eq!(o.submission.as_ref().unwrap().label(), "MIT 第 2 次");
+    assert!(o.events.iter().any(|e| e.text == "提交给 SES 第 1 次") && o.events.iter().any(|e| e.text.ends_with("上一次是 SES 第 1 次")));
+    let o = pay(act(&s, &fin, &o, Action::Return, "部门要求补资料").1);
+    assert!(o.status == Status::Returned && o.submission.is_none());
+    let o = pay(act(&s, &fin, &o, Action::Submit, "").1);
+    let o = pay(act(&s, &fin, &o, Action::Approve, "").1);
+    assert_eq!(act(&s, &fin, &o, Action::MarkPaid, "").0, 422);
+    let o = pay(send(&s, &fin, Department::Mit, 3, &[&o]).1[0].clone());
     assert_eq!(pay(act(&s, &fin, &o, Action::MarkPaid, "").1).status, Status::Paid);
 
     // 预算：只有财务能设置和看到
