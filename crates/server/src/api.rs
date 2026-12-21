@@ -169,7 +169,7 @@ async fn put_payment(State(a): State<Shared>, h: HeaderMap, Path(id): Path<Strin
         }
         if n.category.is_some() && n.category != p.category { known_category(&tx, n.category.as_deref().unwrap_or(""))?; }
         p.copy_editable_from(&n);
-        p.tidy_card();
+        p.tidy();
         p.version += 1;
         db::save(&tx, &p)?;
         let p = db::payment(&tx, &id)?.context("保存后丢失")?;
@@ -233,8 +233,10 @@ async fn action(State(a): State<Shared>, h: HeaderMap, Path(id): Path<String>, J
             }
         };
         // 取汇率可能要联网，先于事务完成。
+        let today = db::today();
         let rate = if r.action == Action::Submit {
-            let p = find(&a.db())?;
+            let mut p = find(&a.db())?;
+            p.date_purchase(today);
             (p.rate.is_none() || p.rate_source == RateSource::Fallback).then(|| fx::resolve(&a, p.txn_date, p.currency)).transpose()?
         } else { None };
         let mut check = None;
@@ -261,7 +263,8 @@ async fn action(State(a): State<Shared>, h: HeaderMap, Path(id): Path<String>, J
         let mut text = r.action.label().to_string();
         match r.action {
             Action::Submit => {
-                let e = p.problems(db::today());
+                p.date_purchase(today);
+                let e = p.problems(today);
                 if !e.is_empty() { return bad(e.join("\n")); }
                 if let Some(i) = &rate {
                     if i.rate.is_none() { return bad(i.note.clone()); }
@@ -347,6 +350,7 @@ async fn put_evidence(State(a): State<Shared>, h: HeaderMap, Path((pid, kind, id
         let Some(p) = db::payment(&tx, &pid)?.filter(|p| p.owner_id == me.id) else { return fail(StatusCode::NOT_FOUND, "找不到这笔申请") };
         if p.evidence.iter().any(|e| e.id == id) { return Ok(Json(p)); } // 重试
         if !p.status.owner_can_edit() { return bad(format!("“{}”状态下不能更改凭证", p.status.label())); }
+        if p.before_purchase() { return bad("采购批准后才能上传凭证"); }
         if p.evidence.iter().filter(|e| e.kind == kind).count() >= 6 { return bad("每类凭证最多 6 张"); }
         let sha = auth::hex(&Sha256::digest(&body));
         let used: i64 = tx.query_row("SELECT coalesce(sum(e.size),0) FROM evidence e JOIN payments p ON p.id=e.payment_id WHERE p.owner_id=?1", [me.id], |r| r.get(0))?;

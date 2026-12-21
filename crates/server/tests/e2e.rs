@@ -234,6 +234,24 @@ fn full_workflow() {
     let q = pay(act(&s, &fin, &q, Action::Approve, "").1);
     assert!(q.status == Status::AwaitingEvidence && q.purchase_approved && q.approved_hkd.is_some());
 
+    // 采购获批前还没有付款：运费、优惠和凭证都不收，日期由服务端按提交当天写入
+    let mut d4 = draft(Kind::Purchase);
+    (d4.txn_date, d4.adjustment) = (ago(5), "-3".parse().unwrap());
+    let d4_path = format!("/api/payments/{}", d4.id);
+    let b = pay(req(&s, &ste, "PUT", &d4_path, Some(json!(d4))).1);
+    assert_eq!((b.delivery_fee, b.adjustment, b.total()), ("0".parse().unwrap(), "0".parse().unwrap(), "204.50".parse().unwrap()));
+    let (c, v) = upload(&s, &ste, &b, EvidenceKind::Payment, &jpg(7));
+    assert!(c == 422 && v["error"].as_str().unwrap().contains("批准"), "{v}");
+    let b = pay(act(&s, &ste, &b, Action::Submit, "").1);
+    assert_eq!((b.status, b.txn_date), (Status::Submitted, today()));
+    let mut b = pay(act(&s, &fin, &b, Action::Approve, "").1);
+    (b.delivery_fee, b.adjustment, b.txn_date) = ("8".parse().unwrap(), "-3".parse().unwrap(), ago(1));
+    let b = pay(req(&s, &ste, "PUT", &d4_path, Some(json!(b))).1);
+    assert_eq!((b.total(), b.txn_date), ("209.50".parse().unwrap(), ago(1)), "批准后照实填写");
+    assert_eq!(upload(&s, &ste, &b, EvidenceKind::Payment, &jpg(7)).0, 200);
+    let b = pay(req(&s, &ste, "GET", "/api/sync?since=0", None).1["payments"].as_array().unwrap().iter().find(|x| x["id"] == json!(b.id)).unwrap().clone());
+    assert_eq!(act(&s, &fin, &b, Action::Reject, "测试").0, 200);
+
     // 财务成员可以审核自己的申请：采购批准、终审、标记报销
     let d3 = draft(Kind::Purchase);
     let o = pay(req(&s, &fin, "PUT", &format!("/api/payments/{}", d3.id), Some(json!(d3))).1);

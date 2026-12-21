@@ -30,6 +30,8 @@ impl App {
         let before = p.clone();
         let rate = self.rate_for(&p);
         let mut leave = false;
+        // 放在 before 之后，旧草稿里的运费和过期的日期更正后才会保存。
+        if editable && p.before_purchase() { p.date_purchase(today()); p.tidy(); }
 
         ui.horizontal(|ui| {
             if ui.button(with(icon::ARROW_LEFT, t!("返回"))).clicked() { leave = true; }
@@ -49,7 +51,10 @@ impl App {
                         if let Some(e) = p.events.last() { notice(ui, &format!("{}：{}", e.actor, tr_record(&e.text)), pal().amber, pal().amber_soft); }
                     }
                     if editable { self.form(ui, &mut p, &rate); } else { self.readonly(ui, &p); }
-                    spot(ui, "evidence", |ui| self.evidence_card(ui, &p, editable));
+                    // 旧版本留下的图片仍要看得到、删得掉。
+                    if !p.before_purchase() || !p.evidence.is_empty() || self.pending.iter().any(|x| x.1 == p.id) {
+                        spot(ui, "evidence", |ui| self.evidence_card(ui, &p, editable));
+                    }
                 });
             });
             ui.add_space(6.0);
@@ -71,6 +76,10 @@ impl App {
     }
 
     fn form(&mut self, ui: &mut Ui, p: &mut Payment, rate: &Option<RateInfo>) {
+        let before = p.before_purchase();
+        if p.kind == Kind::Purchase && !before {
+            notice(ui, t!("采购已批准。付款后请填写实际的付款方式、交易日期、实付金额、运费和优惠，再上传凭证。"), pal().amber, pal().amber_soft);
+        }
         // 一笔申请就是一次付款，先说明这次付款是什么，再填细节。
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -80,7 +89,7 @@ impl App {
             ui.add(TextEdit::multiline(&mut p.note).hint_text(t!("推荐填写：买了什么、用在哪里")).margin(vec2(9.0, 7.0)).desired_rows(2).desired_width(f32::INFINITY));
         });
         card(ui, |ui| {
-            heading(ui, icon::CREDIT_CARD, t!("交易信息"));
+            if before { heading(ui, icon::SHOPPING_CART, t!("采购信息")); } else { heading(ui, icon::CREDIT_CARD, t!("交易信息")); }
             // 停用的领域不再供选择；已选中的仍显示，以免看起来没有选。
             let cats: Vec<&Category> = self.categories.iter().filter(|c| !c.archived || p.category.as_deref() == Some(&c.id)).collect();
             if !cats.is_empty() {
@@ -94,16 +103,18 @@ impl App {
                 for x in Platform::ALL { ui.selectable_value(&mut p.platform, *x, x.show()); }
                 if p.platform == Platform::Other { ui.add(field(&mut p.platform_other).hint_text(t!("请注明平台名称")).desired_width(170.0)); }
             });
-            ui.horizontal_wrapped(|ui| {
+            if !before { ui.horizontal_wrapped(|ui| {
                 label(ui, t!("付款方式"));
                 for x in PayMethod::ALL { ui.selectable_value(&mut p.pay_method, *x, x.show()); }
                 if p.pay_method == PayMethod::Card && ui.add(field(&mut p.card_no).hint_text(t!("卡号后四位")).desired_width(190.0)).changed() { p.card_no = last4(&p.card_no); }
-            });
+            }); }
             ui.horizontal_wrapped(|ui| {
-                label(ui, t!("交易日期"));
-                ui.add(egui_extras::DatePickerButton::new(&mut p.txn_date).id_salt("txn").format("%Y-%m-%d").show_icon(false).highlight_weekends(false));
-                ui.add_space(10.0);
-                ui.label(muted(t!("币种")));
+                if before { label(ui, t!("币种")); } else {
+                    label(ui, t!("交易日期"));
+                    ui.add(egui_extras::DatePickerButton::new(&mut p.txn_date).id_salt("txn").format("%Y-%m-%d").show_icon(false).highlight_weekends(false));
+                    ui.add_space(10.0);
+                    ui.label(muted(t!("币种")));
+                }
                 ComboBox::from_id_salt("ccy").selected_text(p.currency.show()).show_ui(ui, |ui| for c in Currency::ALL { ui.selectable_value(&mut p.currency, *c, c.show()); });
             });
         });
@@ -148,7 +159,8 @@ impl App {
                                 ui.label(muted(t!("数量")));
                                 let mut qty = s.qty;
                                 if ui.add(DragValue::new(&mut qty).range(1..=1_000_000).speed(0.1)).changed() { s.set_qty(qty); }
-                                ui.label(muted(t!("实付 {}", p.currency.display_code())));
+                                let ccy = p.currency.display_code();
+                                ui.label(muted(if before { t!("预计 {ccy}") } else { t!("实付 {ccy}") }));
                                 let mut paid = s.paid();
                                 if decimal(ui, id.with("paid"), &mut paid, "0.00", 90.0) { s.set_paid(paid); }
                                 if !single && ui.small_button(with(icon::TRASH, t!("移除"))).clicked() { drop_sku = Some(j); }
@@ -174,7 +186,7 @@ impl App {
             }
         });
 
-        card(ui, |ui| {
+        if !before { card(ui, |ui| {
             heading(ui, icon::TRUCK, t!("运费与优惠"));
             ui.horizontal_wrapped(|ui| {
                 label(ui, t!("运费"));
@@ -187,7 +199,7 @@ impl App {
                 if decimal(ui, Id::new((&p.id, "adj")), &mut v, t!("减免填 -5"), 90.0) { p.adjustment = v.unwrap_or_default(); }
             });
             ui.label(muted(t!("平台已经减掉的价格直接算进各型号的实付；付款时另外用了券，才填优惠。")));
-        });
+        }); }
         if rate.as_ref().is_some_and(|r| r.rate.is_none()) { notice(ui, &tr(&rate.as_ref().unwrap().note), pal().red, pal().red_soft); }
     }
 
@@ -195,7 +207,10 @@ impl App {
         card(ui, |ui| {
             if !p.note.is_empty() { ui.horizontal_wrapped(|ui| { ui.label(muted(t!("备注"))); ui.label(&p.note); }); }
             ui.horizontal_wrapped(|ui| {
-                for (k, v) in [(t!("平台"), lang::platform(p)), (t!("交易日期"), p.txn_date.to_string()), (t!("付款方式"), lang::pay(p)), (t!("申请人"), format!("{} ({})", p.owner_name, p.owner_abbr))] {
+                let mut rows = vec![(t!("平台"), lang::platform(p))];
+                if !p.before_purchase() { rows.extend([(t!("交易日期"), p.txn_date.to_string()), (t!("付款方式"), lang::pay(p))]); }
+                rows.push((t!("申请人"), format!("{} ({})", p.owner_name, p.owner_abbr)));
+                for (k, v) in rows {
                     ui.label(muted(k));
                     ui.label(v);
                     ui.add_space(14.0);
@@ -259,7 +274,7 @@ impl App {
                         });
                     }
                     if items.is_empty() { ui.label(muted(t!("未上传"))); }
-                    if editable && items.len() < 6 && ui.button(if items.is_empty() { with(icon::UPLOAD_SIMPLE, t!("选择图片")) } else { with(icon::PLUS, t!("再加一张")) }).clicked() {
+                    if editable && !p.before_purchase() && items.len() < 6 && ui.button(if items.is_empty() { with(icon::UPLOAD_SIMPLE, t!("选择图片")) } else { with(icon::PLUS, t!("再加一张")) }).clicked() {
                         if let Some(files) = rfd::FileDialog::new().add_filter(t!("图片"), &["jpg", "jpeg", "png", "webp", "bmp"]).pick_files() {
                             self.send(Cmd::AddEvidence { payment: p.id.clone(), kind: *k, files });
                         }
@@ -314,7 +329,7 @@ impl App {
     fn summary(&mut self, ui: &mut Ui, p: &Payment, rate: &Option<RateInfo>, mine: bool, editable: bool) {
         let value = rate.as_ref().and_then(|r| r.rate);
         card(ui, |ui| {
-            ui.label(muted(t!("付款合计（应与付款截图一致）")));
+            ui.label(muted(if p.before_purchase() { t!("预计合计") } else { t!("付款合计（应与付款截图一致）") }));
             ui.label(strong(format!("{} {}", p.currency.display_code(), money(p.total())), 20.0));
             match (value, rate) {
                 (Some(v), Some(r)) => {
@@ -344,7 +359,7 @@ impl App {
                 problems.extend(p.duplicate_evidence());
                 let has = |k: EvidenceKind| p.evidence.iter().any(|e| e.kind == k) || self.pending.iter().any(|x| x.1 == p.id && x.2 == k);
                 let missing: Vec<_> = EvidenceKind::ALL.iter().filter(|k| !has(**k)).map(|k| k.show()).collect();
-                let buying = p.kind == Kind::Purchase && !p.purchase_approved;
+                let buying = p.before_purchase();
                 let text = if buying { t!("提交采购申请") } else if missing.is_empty() { t!("提交最终审核") } else { t!("提交报销") };
                 let blocked = !buying && p.status == Status::AwaitingEvidence && !missing.is_empty();
                 if ui.add_enabled_ui(problems.is_empty() && !blocked, |ui| primary(ui, &with(action_icon(Action::Submit), text))).inner.clicked() {
