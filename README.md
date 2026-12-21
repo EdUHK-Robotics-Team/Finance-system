@@ -19,13 +19,19 @@
 - [开发指南](docs/开发指南.md) · [分支管理与版本发布](docs/分支管理.md)；开发约定见 [AGENTS.md](AGENTS.md)
 - [安全说明](docs/安全说明.md) · [报告漏洞](SECURITY.md)（请不要在公开 Issue 里描述漏洞）
 
+<!-- macos-install:start -->
 ## macOS 一键安装
 
-1. 保存工作并退出 Finance。打开 [Releases](https://github.com/EdUHK-Robotics-Team/Finance-system/releases)，选团队通知的版本。标有 **Pre-release** 的是测试版。
-2. 从该版本的「macOS 一键安装」复制整行到终端运行。命令会先核对脚本摘要，再安装对应版本并尝试启动。无需 sudo、Homebrew 或 Rust。
-3. 如果想拖拽安装，或旧版没有一键安装命令，下载同一页的 `.dmg` 即可。
+保存工作并退出 Finance，在终端运行以下命令。它会安装**最新版本（含预发布版）**，然后尝试启动应用。
 
-默认装到「应用程序」，没有写入权限时首次安装会放到用户自己的「应用程序」。安装器不更改系统安全设置。应用尚未经过 Apple 公证，首次打开仍可能需要按 [Apple 的说明](https://support.apple.com/zh-cn/102445) 确认。来源或校验有问题时请停止安装。
+```sh
+curl -fsSL https://raw.githubusercontent.com/EdUHK-Robotics-Team/Finance-system/main/packaging/macos/install.sh | sh -s -- --prerelease
+```
+
+命令会直接运行仓库 `main` 分支的安装脚本。要安装指定版本，请从对应的 [Release](https://github.com/EdUHK-Robotics-Team/Finance-system/releases) 下载 `.dmg`。首次打开时，macOS 仍可能要求确认。
+<!-- macos-install:end -->
+
+无需 sudo、Homebrew 或 Rust。默认装到「应用程序」，没有写入权限时首次安装会放到用户自己的「应用程序」。应用尚未经过 Apple 公证。遇到提示时请参阅 [Apple 的说明](https://support.apple.com/zh-cn/102445)，来源或校验有问题时请停止安装。
 
 从发布页下载并检查 `install.sh` 后，也可在脚本所在目录运行以下命令。
 
