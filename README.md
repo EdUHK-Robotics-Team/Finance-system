@@ -1,23 +1,28 @@
 # EdUHK Robotics Finance
 
-队伍报销与采购系统：Rust 桌面客户端（macOS / Windows / Debian）+ Docker 服务端。
+队员在 macOS、Windows 或 Debian 客户端申请采购、填写报销和补交凭证。财务在同一客户端审核、查看预算并导出报账材料。
 
-| 目录 | 内容 |
-| --- | --- |
-| `crates/core` | 两端共用的规则：编号、状态机、汇率折算、BOM 解析、凭证压缩、PDF / Excel / FO 表导出 |
-| `crates/server` | API、SQLite 数据库、Google 登录、汇率抓取、备份、管理接口 |
-| `crates/client` | 桌面客户端 |
-| `crates/secret` | 用系统钥匙串保存登录令牌；记住本机资料放在哪里 |
-| `crates/i18n`、`crates/i18n-macro` | 界面文字简转繁；改了界面文字后运行 `tools/update-s2hk.py`，漏了测试会报错 |
-| `crates/cli` | 供 AI 助手调用的命令行接口 `eduhk-finance-cli` |
-| `deploy` | Dockerfile、compose、环境变量样例 |
-| `packaging`、`.github/workflows` | 三个平台的安装包 |
+[下载客户端](https://github.com/EdUHK-Robotics-Team/Finance-system/releases) · [macOS 一键安装](#macos-一键安装) · [镜像助手](tools/receipts-mac/README.md) · [部署与管理](docs/部署与管理.md) · [开发指南](docs/开发指南.md)
 
-- [部署、Google 登录与管理](docs/部署与管理.md)
-- [业务规则](docs/业务规则.md)
-- [架构设计](docs/架构设计.md) · [界面设计](docs/界面设计.md) · [设计决策](docs/设计决策.md)
-- [开发指南](docs/开发指南.md) · [分支管理与版本发布](docs/分支管理.md)；开发约定见 [AGENTS.md](AGENTS.md)
-- [安全说明](docs/安全说明.md) · [报告漏洞](SECURITY.md)（请不要在公开 Issue 里描述漏洞）
+## 第一次填报
+
+登录后点 **＋ 新建**，按需要选择入口。
+
+| 我要做什么 | 选择 | 准备什么 |
+| --- | --- | --- |
+| 已付款，申请报销 | **报销** | 每次付款建一笔。准备送达截图、付款记录和实物照片，缺图可后补 |
+| 还没买，申请批准 | **采购申请** | 填商品和预计金额，获批并付款后再补实付和凭证 |
+| 让 AI 整理资料 | **让 AI 帮我填** | 复制提示词给能运行本机命令的 AI，附上商品链接和凭证位置 |
+
+**商品标题须逐字复制商品页全文。** 文件简称只用于找图。提交前请逐项核对标题、规格、数量和实付金额。
+
+### 用 Mac 从 iPhone 取图（可选）
+
+需要从手机取图时，另装 [镜像助手（MCP）](tools/receipts-mac/README.md)。把下面这段话附在 Finance 提示词后面。
+
+> 只处理我指定的这笔订单。用 iPhone 镜像分别保存送达截图和付款记录。商品页标题看不全就问我。先查重并核对金额，再保存 Finance 草稿。列出全部明细和缺少的凭证，不要提交。
+
+镜像助手默认由你翻页。截图保存在本机，画面或识别文字可能发给你使用的 AI 服务。**保存 Finance 草稿时会上传所附凭证。**
 
 <!-- macos-install:start -->
 ## macOS 一键安装
@@ -31,39 +36,14 @@ curl -fsSL https://raw.githubusercontent.com/EdUHK-Robotics-Team/Finance-system/
 命令会直接运行仓库 `main` 分支的安装脚本。要安装指定版本，请从对应的 [Release](https://github.com/EdUHK-Robotics-Team/Finance-system/releases) 下载 `.dmg`。首次打开时，macOS 仍可能要求确认。
 <!-- macos-install:end -->
 
-无需 sudo、Homebrew 或 Rust。默认装到「应用程序」，没有写入权限时首次安装会放到用户自己的「应用程序」。应用尚未经过 Apple 公证。遇到提示时请参阅 [Apple 的说明](https://support.apple.com/zh-cn/102445)，来源或校验有问题时请停止安装。
+首次安装请确认版本与团队服务器兼容。应用尚未公证，遇到提示请参阅 [Apple 说明](https://support.apple.com/zh-cn/102445)，来源或校验有问题时请停止安装。后续升级优先使用客户端内更新。
 
-从发布页下载并检查 `install.sh` 后，也可在脚本所在目录运行以下命令。
+[指定版本和安装位置](docs/开发指南.md#macos-安装选项)
 
-| 选择 | 命令 |
-| --- | --- |
-| 下载脚本的这个版本 | `sh install.sh` |
-| 最新正式版 | `sh install.sh --stable` |
-| 包含预发布版，选最高版本 | `sh install.sh --prerelease` |
-| 指定已发布的标签 | `sh install.sh --version v0.3.0-rc.8`（示例，换成实际标签） |
+## 项目文档
 
-可追加 `--user` 只装到 `~/Applications`，或 `--no-open` 安装后不启动。首次安装请确认版本与团队服务器兼容。后续升级优先用客户端内的更新功能，它会检查服务器的版本。
-
-## 开发
-
-```sh
-cargo test          # 包含启动真实服务端的端到端测试
-cargo run -p finance-server -- add-user you@example.com "Your Name" finance
-cargo run -p finance-server                                # http://127.0.0.1:8080
-cargo run -p finance-server -- client-token you@example.com  # 未配置 Google 时的登录口令
-cargo run -p finance-client
-```
-
-同一台电脑测试多个账号时，用 `FINANCE_DATA_DIR` 给每个客户端指定不同的资料文件夹；设置后不会出现首次选择位置的画面。
-
-## 打包
-
-- Debian：`cargo build --release -p finance-client -p finance-cli && packaging/build-deb.sh`
-- macOS 通用版（Apple Silicon + Intel）：`packaging/build-macos.sh`，需要 Rust 和 Xcode Command Line Tools（`xcode-select --install`）。DMG 打开后是带队徽和拖拽指引的安装窗口，背景图与布局在 `packaging/macos/`
-- Windows：在 Linux 上运行 `packaging/build-msi.sh <放 exe 的文件夹>` 生成 MSI，需要 `apt install wixl msitools imagemagick`（Debian 13）。界面和文件清单在 `packaging/windows/`
-- 全部平台：推送 `v0.2.0` 这样的版本号标签后，由 GitHub 的 `release` 工作流检查并生成草稿 Release。编译时设置 `FINANCE_SERVER_URL` 可预填服务器地址。
-
-安装包没有购买代码签名证书。首次打开时，macOS 可能需要在“系统设置 → 隐私与安全性”中允许，Windows 需要在 SmartScreen 中选择“仍要运行”。
+- **使用与管理**　[业务规则](docs/业务规则.md) · [部署与管理](docs/部署与管理.md) · [安全说明](docs/安全说明.md) · [私密报告漏洞](SECURITY.md)
+- **开发与发布**　[开发约定](AGENTS.md) · [本地运行与打包](docs/开发指南.md) · [架构](docs/架构设计.md) · [界面](docs/界面设计.md) · [设计决策](docs/设计决策.md) · [分支与发布](docs/分支管理.md)
 
 ## 许可
 

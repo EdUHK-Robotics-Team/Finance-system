@@ -1,0 +1,4 @@
+interface:
+  display_name: "iPhone 镜像凭证助手"
+  short_description: "用 Mac 浏览器和 iPhone 镜像核对淘宝、拼多多订单与付款图"
+  default_prompt: "请用 $iphone-receipts 在我选定的范围内查找订单和微信付款记录，按同名保存截图并列出待核对项。"
